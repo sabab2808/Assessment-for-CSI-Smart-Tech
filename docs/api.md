@@ -205,7 +205,7 @@ Query parameters, all optional:
 | --- | --- |
 | `event_type` | one type or a comma list, e.g. `FAILSAFE_ENTERED,CONTROLLER_NACK` |
 | `direction` | `NORTH` … |
-| `mode` | mode *after* the event |
+| `mode` | the mode before *or* after the event, so the change into or out of that mode is included |
 | `vehicle_id` | exact match |
 | `from`, `to` | epoch ms, inclusive |
 | `limit` | 1–500, default 50 |
