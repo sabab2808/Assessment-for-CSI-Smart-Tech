@@ -1,5 +1,6 @@
 node_modules/
 backend/dist/
 frontend/dist/
+*.tsbuildinfo
 factory.db*
 .env
