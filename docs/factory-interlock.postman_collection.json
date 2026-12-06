@@ -1,0 +1,1204 @@
+{
+  "info": {
+    "name": "Factory Floor Traffic & Bay Interlock",
+    "description": "Requests for the interlock API (see docs/api.md). Start the server with `npm run dev`. Variables: baseUrl, junctionId, and pendingCommandId, which requests that return a pending controller command set for you.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:3000"
+    },
+    {
+      "key": "junctionId",
+      "value": "junction-a"
+    },
+    {
+      "key": "pendingCommandId",
+      "value": ""
+    },
+    {
+      "key": "manualJunctionId",
+      "value": ""
+    },
+    {
+      "key": "runId",
+      "value": "demo"
+    }
+  ],
+  "item": [
+    {
+      "name": "Junctions",
+      "item": [
+        {
+          "name": "Health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "health"
+              ]
+            }
+          }
+        },
+        {
+          "name": "List junctions",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get junction",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Create junction (T-junction, no WEST)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id\": \"junction-b\",\n  \"name\": \"Junction B\",\n  \"approaches\": [\n    \"NORTH\",\n    \"SOUTH\",\n    \"EAST\"\n  ],\n  \"yellow_ms\": 5000,\n  \"all_red_ms\": 2000,\n  \"min_green_ms\": 10000,\n  \"max_green_ms\": 60000,\n  \"manual_override_ttl_ms\": 30000,\n  \"ack_timeout_ms\": 5000,\n  \"controller\": {\n    \"mode\": \"AUTO_ACK\",\n    \"latency_ms\": 300,\n    \"delay_ms\": 2500\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions"
+              ]
+            },
+            "description": "201 with the new junction. It starts in fail-safe (COMMISSIONING) and goes green after its controller confirms all-red. 409 JUNCTION_EXISTS if it is already there."
+          }
+        },
+        {
+          "name": "Create junction - unsafe yellow (400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id\": \"junction-unsafe\",\n  \"name\": \"Too short\",\n  \"yellow_ms\": 3000\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions"
+              ]
+            },
+            "description": "Rejected: yellow must be at least 5000 ms."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Telemetry",
+      "item": [
+        {
+          "name": "Truck arrives EAST",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"runId\", Date.now().toString(36));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"event_id\": \"{{$guid}}\",\n  \"junction_id\": \"{{junctionId}}\",\n  \"event_type\": \"VEHICLE_ARRIVED\",\n  \"vehicle_id\": \"truck-12-{{runId}}\",\n  \"vehicle_type\": \"TRUCK\",\n  \"direction\": \"EAST\",\n  \"sequence_no\": 1,\n  \"timestamp\": \"{{$isoTimestamp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/telemetry/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "telemetry",
+                "events"
+              ]
+            },
+            "description": "Starts a run: vehicle ids in this folder get a fresh {{runId}} suffix, so the folder can be re-run."
+          }
+        },
+        {
+          "name": "Forklift arrives NORTH",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"event_id\": \"{{$guid}}\",\n  \"junction_id\": \"{{junctionId}}\",\n  \"event_type\": \"VEHICLE_ARRIVED\",\n  \"vehicle_id\": \"forklift-7-{{runId}}\",\n  \"vehicle_type\": \"FORKLIFT\",\n  \"direction\": \"NORTH\",\n  \"sequence_no\": 1,\n  \"timestamp\": \"{{$isoTimestamp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/telemetry/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "telemetry",
+                "events"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Emergency arrives WEST",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"event_id\": \"{{$guid}}\",\n  \"junction_id\": \"{{junctionId}}\",\n  \"event_type\": \"VEHICLE_ARRIVED\",\n  \"vehicle_id\": \"ambulance-1-{{runId}}\",\n  \"vehicle_type\": \"EMERGENCY\",\n  \"direction\": \"WEST\",\n  \"sequence_no\": 1,\n  \"timestamp\": \"{{$isoTimestamp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/telemetry/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "telemetry",
+                "events"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Emergency clears WEST",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"event_id\": \"{{$guid}}\",\n  \"junction_id\": \"{{junctionId}}\",\n  \"event_type\": \"VEHICLE_CLEARED\",\n  \"vehicle_id\": \"ambulance-1-{{runId}}\",\n  \"vehicle_type\": \"EMERGENCY\",\n  \"direction\": \"WEST\",\n  \"sequence_no\": 2,\n  \"timestamp\": \"{{$isoTimestamp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/telemetry/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "telemetry",
+                "events"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Truck clears EAST",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"event_id\": \"{{$guid}}\",\n  \"junction_id\": \"{{junctionId}}\",\n  \"event_type\": \"VEHICLE_CLEARED\",\n  \"vehicle_id\": \"truck-12-{{runId}}\",\n  \"vehicle_type\": \"TRUCK\",\n  \"direction\": \"EAST\",\n  \"sequence_no\": 2,\n  \"timestamp\": \"{{$isoTimestamp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/telemetry/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "telemetry",
+                "events"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Duplicate event_id (send twice)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"event_id\": \"evt-dup-{{runId}}\",\n  \"junction_id\": \"{{junctionId}}\",\n  \"event_type\": \"VEHICLE_ARRIVED\",\n  \"vehicle_id\": \"employee-3-{{runId}}\",\n  \"vehicle_type\": \"EMPLOYEE_VEHICLE\",\n  \"direction\": \"SOUTH\",\n  \"sequence_no\": 1,\n  \"timestamp\": \"{{$isoTimestamp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/telemetry/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "telemetry",
+                "events"
+              ]
+            },
+            "description": "First send: accepted. Second send: status duplicate, nothing changes."
+          }
+        },
+        {
+          "name": "Stale sequence_no (ignored)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"event_id\": \"{{$guid}}\",\n  \"junction_id\": \"{{junctionId}}\",\n  \"event_type\": \"VEHICLE_CLEARED\",\n  \"vehicle_id\": \"employee-3-{{runId}}\",\n  \"vehicle_type\": \"EMPLOYEE_VEHICLE\",\n  \"direction\": \"SOUTH\",\n  \"sequence_no\": 0,\n  \"timestamp\": \"{{$isoTimestamp}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/telemetry/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "telemetry",
+                "events"
+              ]
+            },
+            "description": "sequence_no 0 is older than the arrival (1), so it is ignored as STALE."
+          }
+        },
+        {
+          "name": "Batch (processed in order)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "[\n  {\n    \"event_id\": \"{{$guid}}\",\n    \"junction_id\": \"{{junctionId}}\",\n    \"event_type\": \"VEHICLE_ARRIVED\",\n    \"vehicle_id\": \"agv-1-{{runId}}\",\n    \"vehicle_type\": \"FORKLIFT\",\n    \"direction\": \"EAST\",\n    \"sequence_no\": 1,\n    \"timestamp\": \"{{$isoTimestamp}}\"\n  },\n  {\n    \"event_id\": \"{{$guid}}\",\n    \"junction_id\": \"{{junctionId}}\",\n    \"event_type\": \"VEHICLE_CLEARED\",\n    \"vehicle_id\": \"agv-1-{{runId}}\",\n    \"vehicle_type\": \"FORKLIFT\",\n    \"direction\": \"EAST\",\n    \"sequence_no\": 2,\n    \"timestamp\": \"{{$isoTimestamp}}\"\n  }\n]",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/telemetry/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "telemetry",
+                "events"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Malformed payload (400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"event_id\": \"bad-1\",\n  \"junction_id\": \"{{junctionId}}\",\n  \"event_type\": \"VEHICLE_ARRIVED\",\n  \"vehicle_id\": \"x\",\n  \"vehicle_type\": \"BICYCLE\",\n  \"direction\": \"UP\",\n  \"sequence_no\": -1\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/telemetry/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "telemetry",
+                "events"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Operator commands",
+      "item": [
+        {
+          "name": "Manual green EAST (30 s)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"MANUAL_GREEN_REQUEST\",\n  \"direction\": \"EAST\",\n  \"ttl_ms\": 30000,\n  \"operator_id\": \"op-01\",\n  \"command_id\": \"{{$guid}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}/commands",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}",
+                "commands"
+              ]
+            },
+            "description": "202 accepted. 409 EMERGENCY_ACTIVE or FAILSAFE_ACTIVE when the interlock refuses."
+          }
+        },
+        {
+          "name": "Return to automatic",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"RETURN_TO_AUTOMATIC\",\n  \"operator_id\": \"op-01\",\n  \"command_id\": \"{{$guid}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}/commands",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}",
+                "commands"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Controller",
+      "description": "Fault injection on the main junction, then a walkthrough on a fresh junction whose controller you answer yourself. Run the walkthrough in order; steps 3 and 6 first wait for the junction's own timers.",
+      "item": [
+        {
+          "name": "Get controller (pending command, log)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}/controller",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}",
+                "controller"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Simulator: NACK every command",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"mode\": \"NACK\",\n  \"latency_ms\": 300,\n  \"delay_ms\": 2500\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}/controller",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}",
+                "controller"
+              ]
+            },
+            "description": "The next phase change is refused and the junction fails safe. Set AUTO_ACK again to recover."
+          }
+        },
+        {
+          "name": "Simulator: AUTO_ACK",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"mode\": \"AUTO_ACK\",\n  \"latency_ms\": 300,\n  \"delay_ms\": 2500\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}/controller",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}",
+                "controller"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Walkthrough 1 · create junction answered by hand",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"manualJunctionId\", \"plc-demo-\" + Date.now().toString(36));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id\": \"{{manualJunctionId}}\",\n  \"name\": \"PLC demo\",\n  \"controller\": {\n    \"mode\": \"MANUAL\",\n    \"latency_ms\": 300,\n    \"delay_ms\": 2500\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions"
+              ]
+            },
+            "description": "Starts in fail-safe with an all-red command waiting for the controller (you)."
+          }
+        },
+        {
+          "name": "Walkthrough 2 · DELAYED_ACK in 1 s",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"junction_id\": \"{{manualJunctionId}}\",\n  \"command_id\": \"{{pendingCommandId}}\",\n  \"result\": \"DELAYED_ACK\",\n  \"delay_ms\": 1000\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/controller/ack",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "controller",
+                "ack"
+              ]
+            },
+            "description": "202 scheduled. One second later all-red is confirmed and fail-safe clears; after the 2 s all-red interval the server sends a GREEN command."
+          }
+        },
+        {
+          "name": "Walkthrough 3 · get junction (waits 3.5 s)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 3500);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{manualJunctionId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{manualJunctionId}}"
+              ]
+            },
+            "description": "Captures the pending GREEN command."
+          }
+        },
+        {
+          "name": "Walkthrough 4 · NACK",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"junction_id\": \"{{manualJunctionId}}\",\n  \"command_id\": \"{{pendingCommandId}}\",\n  \"result\": \"NACK\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/controller/ack",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "controller",
+                "ack"
+              ]
+            },
+            "description": "Controller refuses: fail-safe (CONTROLLER_NACK), and an all-red command goes out at once."
+          }
+        },
+        {
+          "name": "Walkthrough 5 · OFFLINE",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"junction_id\": \"{{manualJunctionId}}\",\n  \"command_id\": \"{{pendingCommandId}}\",\n  \"result\": \"OFFLINE\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/controller/ack",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "controller",
+                "ack"
+              ]
+            },
+            "description": "The all-red command fails too: controller OFFLINE, retry scheduled with backoff (5 s)."
+          }
+        },
+        {
+          "name": "Walkthrough 6 · get junction (waits 5.5 s)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(() => {}, 5500);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{manualJunctionId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{manualJunctionId}}"
+              ]
+            },
+            "description": "Captures the retried all-red command."
+          }
+        },
+        {
+          "name": "Walkthrough 7 · ACK",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const s = body.state || body;",
+                  "const p = s && s.controller && s.controller.pending_command;",
+                  "if (p) pm.collectionVariables.set(\"pendingCommandId\", p.command_id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"junction_id\": \"{{manualJunctionId}}\",\n  \"command_id\": \"{{pendingCommandId}}\",\n  \"result\": \"ACK\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/controller/ack",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "controller",
+                "ack"
+              ]
+            },
+            "description": "All-red confirmed: fail-safe clears and the junction resumes automatic control."
+          }
+        },
+        {
+          "name": "Walkthrough 8 · same ACK again (stale)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"junction_id\": \"{{manualJunctionId}}\",\n  \"command_id\": \"{{pendingCommandId}}\",\n  \"result\": \"ACK\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/controller/ack",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "controller",
+                "ack"
+              ]
+            },
+            "description": "Unless a newer command is already pending, this id is no longer pending: recorded as stale, nothing changes."
+          }
+        }
+      ]
+    },
+    {
+      "name": "History & stats",
+      "item": [
+        {
+          "name": "History (latest 50)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}/history?limit=50",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}",
+                "history"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "50"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "History filtered",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}/history?event_type=FAILSAFE_ENTERED,EMERGENCY_PREEMPTION_STARTED&limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}",
+                "history"
+              ],
+              "query": [
+                {
+                  "key": "event_type",
+                  "value": "FAILSAFE_ENTERED,EMERGENCY_PREEMPTION_STARTED"
+                },
+                {
+                  "key": "direction",
+                  "value": "WEST",
+                  "disabled": true
+                },
+                {
+                  "key": "mode",
+                  "value": "EMERGENCY",
+                  "disabled": true
+                },
+                {
+                  "key": "limit",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": "Enable direction / mode to narrow further. Page with cursor=<next_cursor>."
+          }
+        },
+        {
+          "name": "History facets",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}/history/facets",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}",
+                "history",
+                "facets"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Verify audit hash chain",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}/history/verify",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}",
+                "history",
+                "verify"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Stats (last hour)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}/stats?window_ms=3600000",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}",
+                "stats"
+              ],
+              "query": [
+                {
+                  "key": "window_ms",
+                  "value": "3600000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Tick now",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/junctions/{{junctionId}}/tick",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "junctions",
+                "{{junctionId}}",
+                "tick"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,534 +1,726 @@
-export const DIRECTIONS = ["NORTH", "SOUTH", "EAST", "WEST"] as const;
-export type Direction = (typeof DIRECTIONS)[number];
-export type Signal = "RED" | "YELLOW" | "GREEN";
-export type Phase = "NS" | "EW";
-export type Mode = "AUTOMATIC" | "MANUAL" | "EMERGENCY" | "DEGRADED";
-export type Signals = Record<Direction, Signal>;
-export interface Config {
-  id: string;
-  name: string;
-  yellow_ms: number;
-  all_red_ms: number;
-  min_green_ms: number;
-  max_green_ms: number;
-  manual_override_ttl_ms: number;
-  phaseGroups?: { NS: Direction[]; EW: Direction[] };
-  ack_timeout_ms?: number;
-  weights?: Partial<{
-    queue: number;
-    priority: number;
-    wait: number;
-    hysteresis: number;
-    starvation_bonus: number;
-    starvation_threshold_ms: number;
-    max_emergency_hold_ms: number;
-  }>;
-}
-export interface Vehicle {
+/**
+ * Junction state machine: decide(state, input, now) -> Decision.
+ *
+ * Pure and synchronous. It never reads the clock, never touches I/O and never
+ * mutates its input. Side effects (controller commands, audit rows) come back
+ * as data for the application layer to persist and dispatch.
+ */
+import {
+  DIRECTIONS,
+  PHASE_OF,
+  allRed,
+  countQueues,
+  opposite,
+  type CommandStatus,
+  type ControllerResult,
+  type Direction,
+  type EmergencyRequest,
+  type JunctionState,
+  type Mode,
+  type Phase,
+  type Signals,
+  type Stage,
+  type VehicleType,
+} from "./model.js";
+import { assertSafe, hasConflictingGreens, sameSignals } from "./safety.js";
+import { approachesOf, phaseScores } from "./scoring.js";
+
+export * from "./model.js";
+export { SafetyViolation, hasConflictingGreens } from "./safety.js";
+export { phaseScores, phaseScore, type PhaseScore } from "./scoring.js";
+
+export interface TelemetryInput {
+  type: "VEHICLE_ARRIVED" | "VEHICLE_CLEARED";
+  vehicleId: string;
+  vehicleType: VehicleType;
   direction: Direction;
-  type: "EMERGENCY" | "TRUCK" | "FORKLIFT" | "EMPLOYEE_VEHICLE";
   sequence: number;
-  arrivedAt: number;
 }
-export interface State {
-  config: Config;
-  mode: Mode;
-  desired: Signals;
-  actual: Signals;
-  controller: "ONLINE" | "OFFLINE" | "UNKNOWN";
-  stage: "GREEN" | "YELLOW" | "ALL_RED";
-  active: Phase;
-  pending: Phase | null;
-  deadline: number | null;
-  greenSince: number;
-  queues: Record<Direction, number>;
-  version: number;
-  pendingCommand: string | null;
-  pendingSentAt: number | null;
-  manual: { direction: Direction; expires: number; operatorId?: string } | null;
-  vehicles: Record<string, Vehicle>;
-  tombstones: Record<string, number>;
-  lastSequence: Record<string, number>;
-  emergencyQueue: Array<{
-    vehicleId: string;
-    direction: Direction;
-    arrivedAt: number;
-  }>;
-  activeEmergency: {
-    vehicleId: string;
-    direction: Direction;
-    expires: number | null;
-  } | null;
-  seen: Set<string>;
-  audit: Array<{
-    at: number;
-    type: string;
-    detail?: unknown;
-    modeBefore: Mode;
-    modeAfter: Mode;
-  }>;
-}
+
 export type Input =
+  | TelemetryInput
   | {
-      type: "ARRIVE" | "CLEAR";
-      eventId: string;
-      vehicleId: string;
+      type: "MANUAL_GREEN_REQUEST";
       direction: Direction;
-      vehicleType?: Vehicle["type"];
-      sequence?: number;
+      ttlMs?: number;
+      operatorId?: string | null;
     }
-  | { type: "MANUAL"; direction: Direction; ttl: number; operatorId?: string }
-  | { type: "AUTO" }
-  | { type: "ACK"; commandId: string; result: "ACK" | "NACK" | "OFFLINE" }
+  | { type: "RETURN_TO_AUTOMATIC"; operatorId?: string | null }
   | {
-      type: "EMERGENCY";
-      vehicleId: string;
-      direction: Direction;
-      arrivedAt?: number;
+      type: "CONTROLLER_RESPONSE";
+      commandId: string;
+      result: ControllerResult;
+      /** what the controller says it is physically showing (optional) */
+      reported?: Signals;
     }
   | { type: "TICK" }
   | { type: "RECOVER" };
-export const phaseOf = (d: Direction, config?: Config): Phase =>
-  (config?.phaseGroups?.NS ?? ["NORTH", "SOUTH"]).includes(d) ? "NS" : "EW";
-const reds = (): Signals => ({
-  NORTH: "RED",
-  SOUTH: "RED",
-  EAST: "RED",
-  WEST: "RED",
-});
-export function createState(config: Config): State {
-  const initialSignals = reds();
-  for (const d of config.phaseGroups?.NS ?? ["NORTH", "SOUTH"])
-    initialSignals[d] = "GREEN";
-  return {
-    config,
-    mode: "AUTOMATIC",
-    desired: { ...initialSignals },
-    actual: { ...initialSignals },
-    controller: "ONLINE",
-    stage: "GREEN",
-    active: "NS",
-    pending: null,
-    deadline: null,
-    greenSince: 0,
-    queues: { NORTH: 0, SOUTH: 0, EAST: 0, WEST: 0 },
-    version: 0,
-    pendingCommand: null,
-    pendingSentAt: null,
-    manual: null,
-    vehicles: {},
-    tombstones: {},
-    lastSequence: {},
-    emergencyQueue: [],
-    activeEmergency: null,
-    seen: new Set(),
-    audit: [],
-  };
+
+export type Outcome =
+  | "APPLIED"
+  | "STALE"
+  | "REPEATED_ARRIVAL"
+  | "CLEARED_BEFORE_ARRIVAL"
+  | "ACCEPTED"
+  | "NOOP"
+  | "REJECTED";
+
+export interface AuditEntry {
+  type: string;
+  direction?: Direction | null;
+  vehicleId?: string | null;
+  commandId?: string | null;
+  detail: Record<string, unknown>;
 }
-function invariant(s: State) {
-  const ns = s.config.phaseGroups?.NS ?? ["NORTH", "SOUTH"];
-  const ew = s.config.phaseGroups?.EW ?? ["EAST", "WEST"];
-  const conflictingGreen = (signals: Signals) =>
-    ns.some((d) => signals[d] === "GREEN") &&
-    ew.some((d) => signals[d] === "GREEN");
-  if (conflictingGreen(s.desired) || conflictingGreen(s.actual))
-    throw new Error("CONFLICTING_GREENS");
-  if (
-    s.stage === "ALL_RED" &&
-    Object.values(s.desired).some((x) => x !== "RED")
-  )
-    throw new Error("ALL_RED_MUST_BE_RED");
+
+export interface SendSignals {
+  type: "SEND_SIGNALS";
+  commandId: string;
+  stage: Stage;
+  signals: Signals;
+  reason: string;
 }
-const DEFAULT_WEIGHTS = {
-  queue: 10,
-  priority: 1,
-  wait: 0.1,
-  hysteresis: 10,
-  starvation_bonus: 1000,
-  starvation_threshold_ms: 60000,
-  max_emergency_hold_ms: 120000,
-};
-const greens = (p: Phase, config: Config): Signals => {
-  const x = reds();
-  for (const d of DIRECTIONS) if (phaseOf(d, config) === p) x[d] = "GREEN";
+
+export interface Passage {
+  vehicleId: string;
+  direction: Direction;
+  vehicleType: VehicleType;
+  arrivedAt: number;
+  clearedAt: number;
+}
+
+export interface Decision {
+  state: JunctionState;
+  /** false when the input had no observable effect (e.g. an idle tick) */
+  changed: boolean;
+  outcome: Outcome;
+  rejection: { code: string; message: string } | null;
+  modeBefore: Mode;
+  audit: AuditEntry[];
+  effects: SendSignals[];
+  commandUpdates: Array<{ commandId: string; status: CommandStatus }>;
+  passages: Passage[];
+}
+
+class Ctx {
+  audit: AuditEntry[] = [];
+  effects: SendSignals[] = [];
+  commandUpdates: Decision["commandUpdates"] = [];
+  passages: Passage[] = [];
+  outcome: Outcome = "APPLIED";
+  rejection: Decision["rejection"] = null;
+  constructor(
+    public s: JunctionState,
+    public now: number,
+  ) {}
+  log(entry: AuditEntry) {
+    this.audit.push(entry);
+  }
+  reject(
+    code: string,
+    message: string,
+    detail: Record<string, unknown>,
+    type = "COMMAND_REJECTED",
+  ) {
+    this.outcome = "REJECTED";
+    this.rejection = { code, message };
+    this.log({ type, detail: { code, message, ...detail } });
+  }
+}
+
+const greensFor = (s: JunctionState, phase: Phase): Signals => {
+  const x = allRed();
+  for (const d of approachesOf(s, phase)) x[d] = "GREEN";
   return x;
 };
-function phaseScore(s: State, p: Phase, now: number) {
-  const w = { ...DEFAULT_WEIGHTS, ...s.config.weights };
-  const dirs = DIRECTIONS.filter((d) => phaseOf(d, s.config) === p);
-  const vehicles = Object.values(s.vehicles).filter((v) =>
-    dirs.includes(v.direction),
-  );
-  const q = dirs.reduce((n, d) => n + s.queues[d], 0);
-  const priority = vehicles.reduce(
-    (n, v) =>
-      n +
-      { EMERGENCY: 100, TRUCK: 30, FORKLIFT: 20, EMPLOYEE_VEHICLE: 10 }[v.type],
-    0,
-  );
-  const oldest = vehicles.length
-    ? Math.max(...vehicles.map((v) => now - v.arrivedAt))
-    : 0;
-  return (
-    q * w.queue +
-    priority * w.priority +
-    (oldest / 1000) * w.wait +
-    (oldest >= w.starvation_threshold_ms ? w.starvation_bonus : 0)
-  );
+
+const yellowFor = (s: JunctionState, phase: Phase): Signals => {
+  const x = allRed();
+  for (const d of approachesOf(s, phase)) x[d] = "YELLOW";
+  return x;
+};
+
+/* ---------------------------------------------------------------- commands */
+
+function send(ctx: Ctx, signals: Signals, reason: string) {
+  const s = ctx.s;
+  if (s.controller.pending)
+    ctx.commandUpdates.push({
+      commandId: s.controller.pending.id,
+      status: "SUPERSEDED",
+    });
+  s.controller.commandSeq += 1;
+  const id = `${s.config.id}-cmd-${s.controller.commandSeq}`;
+  s.controller.pending = { id, stage: s.stage, signals, sentAt: ctx.now };
+  s.desired = signals;
+  ctx.effects.push({ type: "SEND_SIGNALS", commandId: id, stage: s.stage, signals, reason });
+  ctx.log({
+    type: "SIGNAL_COMMAND_SENT",
+    commandId: id,
+    detail: { stage: s.stage, signals, reason },
+  });
 }
-function transition(
-  s: State,
+
+/* ------------------------------------------------------------ stage machine */
+
+/** Start GREEN -> YELLOW -> ALL_RED -> GREEN(target), or retarget a clearance already running. */
+function beginChange(
+  ctx: Ctx,
   target: Phase,
-  now: number,
-  send: (signals: Signals) => void,
+  reason: string,
+  extra: Record<string, unknown> = {},
 ) {
-  if (s.stage === "YELLOW" || s.stage === "ALL_RED") {
-    s.pending = target;
+  const s = ctx.s;
+  if (s.mode === "DEGRADED") return;
+  if (s.stage !== "GREEN") {
+    if (s.nextPhase !== target) {
+      ctx.log({
+        type: "PHASE_TARGET_CHANGED",
+        detail: { from: s.nextPhase, to: target, reason },
+      });
+      s.nextPhase = target;
+    }
     return;
   }
-  if (target === s.active) return;
-  s.pending = target;
+  if (target === s.activePhase) return;
+  s.nextPhase = target;
   s.stage = "YELLOW";
-  s.deadline = null;
-  const y = reds();
-  for (const d of DIRECTIONS)
-    if (phaseOf(d, s.config) === s.active) y[d] = "YELLOW";
-  send(y);
+  s.stageEndsAt = null;
+  s.greenSince = null;
+  ctx.log({
+    type: "PHASE_CHANGE_STARTED",
+    detail: { from: s.activePhase, to: target, reason, ...extra },
+  });
+  send(ctx, yellowFor(s, s.activePhase), `CLEARANCE_${reason}`);
 }
-export function decide(
-  old: State,
-  input: Input,
-  now: number,
-): {
-  state: State;
-  effects: Array<{ type: "SEND"; commandId: string; signals: Signals }>;
-} {
-  const s = structuredClone(old) as State;
-  const effects: Array<{ type: "SEND"; commandId: string; signals: Signals }> =
-    [];
-  const log = (type: string, detail?: unknown) =>
-    s.audit.push({
-      at: now,
-      type,
-      detail,
-      modeBefore: old.mode,
-      modeAfter: s.mode,
-    });
-  const send = (signals: Signals) => {
-    const id = `${s.config.id}-${s.version + 1}-${now}`;
-    s.pendingCommand = id;
-    s.pendingSentAt = now;
-    s.desired = signals;
-    effects.push({ type: "SEND", commandId: id, signals });
-  };
-  if (input.type === "ARRIVE" || input.type === "CLEAR") {
-    if (s.seen.has(input.eventId)) {
-      log("DUPLICATE", input.eventId);
-    } else {
-      s.seen.add(input.eventId);
-      const prev = s.lastSequence[input.vehicleId] ?? -1;
-      const seq = input.sequence ?? prev + 1;
-      if (seq <= prev) {
-        log("IGNORED_STALE", input);
-      } else {
-        s.lastSequence[input.vehicleId] = seq;
-        if (input.type === "ARRIVE") {
-          if (input.vehicleId in s.tombstones) {
-            delete s.tombstones[input.vehicleId];
-            log("LATE_ARRIVAL_IGNORED", input);
-          } else if (!(input.vehicleId in s.vehicles)) {
-            s.vehicles[input.vehicleId] = {
-              direction: input.direction,
-              type: input.vehicleType ?? "EMPLOYEE_VEHICLE",
-              sequence: seq,
-              arrivedAt: now,
-            };
-            s.queues[input.direction]++;
-            log("VEHICLE_ARRIVED", input);
-          }
-        } else if (input.vehicleId in s.vehicles) {
-          const v = s.vehicles[input.vehicleId];
-          delete s.vehicles[input.vehicleId];
-          s.queues[v.direction] = Math.max(0, s.queues[v.direction] - 1);
-          s.emergencyQueue = s.emergencyQueue.filter(
-            (e) => e.vehicleId !== input.vehicleId,
-          );
-          if (s.activeEmergency?.vehicleId === input.vehicleId)
-            s.activeEmergency = null;
-          log("VEHICLE_CLEARED", input);
-        } else {
-          s.tombstones[input.vehicleId] = seq;
-          log("CLEARED_TOMBSTONE", input);
-        }
-      }
-    }
-    if (
-      input.type === "CLEAR" &&
-      s.mode === "EMERGENCY" &&
-      !s.activeEmergency
-    ) {
-      const next = s.emergencyQueue.shift();
-      if (next) {
-        s.activeEmergency = { ...next, expires: null };
-        transition(s, phaseOf(next.direction, s.config), now, send);
-      } else {
-        s.mode = s.manual && s.manual.expires > now ? "MANUAL" : "AUTOMATIC";
-        if (s.mode === "AUTOMATIC") s.manual = null;
-        else if (s.manual && phaseOf(s.manual.direction, s.config) !== s.active)
-          transition(s, phaseOf(s.manual.direction, s.config), now, send);
-        log("EMERGENCY_ENDED");
-      }
-    }
-  } else if (input.type === "MANUAL") {
-    if (s.mode === "DEGRADED" || s.mode === "EMERGENCY")
-      throw new Error("COMMAND_NOT_ALLOWED");
-    s.manual = {
-      direction: input.direction,
-      expires: now + input.ttl,
-      operatorId: input.operatorId,
-    };
-    s.mode = "MANUAL";
-    const p = phaseOf(input.direction, s.config);
-    if (s.stage === "YELLOW" || s.stage === "ALL_RED") {
-      if (s.pending && s.pending !== p)
-        log("SUPERSEDED", {
-          superseded_phase: s.pending,
-          replacement: p,
-          operatorId: input.operatorId,
-        });
-      s.pending = p;
-      log("MANUAL_TARGET_QUEUED", input);
-    } else if (p !== s.active) transition(s, p, now, send);
-    log("MANUAL_REQUEST", input);
-  } else if (input.type === "AUTO") {
-    if (s.mode === "AUTOMATIC") {
-      log("RETURN_TO_AUTOMATIC_NOOP");
-    } else if (s.mode !== "MANUAL")
-      throw new Error("RETURN_TO_AUTO_NOT_ALLOWED");
-    else {
-      s.manual = null;
-      s.mode = "AUTOMATIC";
-      if (s.stage === "GREEN") {
-        const other = s.active === "NS" ? "EW" : "NS";
-        if (
-          DIRECTIONS.some(
-            (d) => phaseOf(d, s.config) === other && s.queues[d] > 0,
-          )
-        )
-          transition(s, other, now, send);
-      }
-      log("RETURN_TO_AUTOMATIC");
-    }
-  } else if (input.type === "ACK") {
-    if (input.commandId !== s.pendingCommand) {
-      log("STALE_ACK", input);
-      s.version++;
-      return { state: s, effects };
-    }
-    if (input.result !== "ACK") {
-      s.mode = "DEGRADED";
-      s.controller = input.result === "OFFLINE" ? "OFFLINE" : "ONLINE";
-      s.pending = null;
-      s.stage = "ALL_RED";
-      s.deadline = null;
-      send(reds());
-      log("CONTROLLER_FAILURE", input);
-    } else {
-      const recovering = s.mode === "DEGRADED" && s.stage === "ALL_RED";
-      s.actual = { ...s.desired };
-      s.pendingCommand = null;
-      s.pendingSentAt = null;
-      s.controller = "ONLINE";
-      if (s.stage === "YELLOW") {
-        s.deadline = now + s.config.yellow_ms;
-        log("YELLOW_ACK", input);
-      } else if (s.stage === "ALL_RED") {
-        s.deadline = now + s.config.all_red_ms;
-        if (recovering) {
-          const emergency = s.emergencyQueue.shift();
-          if (emergency) {
-            s.activeEmergency = { ...emergency, expires: null };
-            s.pending = phaseOf(emergency.direction, s.config);
-            s.mode = "EMERGENCY";
-          } else {
-            s.mode =
-              s.manual && s.manual.expires > now ? "MANUAL" : "AUTOMATIC";
-            if (
-              s.mode === "MANUAL" &&
-              s.manual &&
-              phaseOf(s.manual.direction, s.config) !== s.active
-            )
-              s.pending = phaseOf(s.manual.direction, s.config);
-          }
-          log("RECOVERY_CONFIRMED", input);
-        } else log("ALL_RED_ACK", input);
-      } else {
-        s.greenSince = now;
-        if (s.mode === "EMERGENCY" && s.activeEmergency)
-          s.activeEmergency.expires =
-            now +
-            ((s.config.weights ?? DEFAULT_WEIGHTS).max_emergency_hold_ms ??
-              DEFAULT_WEIGHTS.max_emergency_hold_ms);
-        s.deadline =
-          s.mode === "EMERGENCY"
-            ? (s.activeEmergency?.expires ??
-              now + DEFAULT_WEIGHTS.max_emergency_hold_ms)
-            : now + s.config.min_green_ms;
-        log("CONTROLLER_ACK", input);
-      }
-    }
-  } else if (input.type === "EMERGENCY") {
-    if (
-      !s.emergencyQueue.some((e) => e.vehicleId === input.vehicleId) &&
-      s.activeEmergency?.vehicleId !== input.vehicleId
-    ) {
-      const e = {
-        vehicleId: input.vehicleId,
-        direction: input.direction,
-        arrivedAt: input.arrivedAt ?? now,
-      };
-      if (s.mode === "DEGRADED") {
-        s.emergencyQueue.push(e);
-        log("EMERGENCY_DEFERRED_DEGRADED", e);
-      } else if (s.activeEmergency) s.emergencyQueue.push(e);
-      else {
-        s.activeEmergency = { ...e, expires: null };
-        s.mode = "EMERGENCY";
-        transition(s, phaseOf(e.direction, s.config), now, send);
-        if (s.stage === "GREEN" && phaseOf(e.direction, s.config) === s.active)
-          s.activeEmergency.expires =
-            now +
-            ((s.config.weights ?? DEFAULT_WEIGHTS).max_emergency_hold_ms ??
-              DEFAULT_WEIGHTS.max_emergency_hold_ms);
-      }
-      log("EMERGENCY_ARRIVED", e);
-    }
-  } else if (input.type === "RECOVER") {
-    const active = s.activeEmergency
-      ? {
-          vehicleId: s.activeEmergency.vehicleId,
-          direction: s.activeEmergency.direction,
-          arrivedAt: s.vehicles[s.activeEmergency.vehicleId]?.arrivedAt ?? now,
-        }
-      : null;
-    const candidates = [
-      ...(active ? [active] : []),
-      ...s.emergencyQueue,
-    ].filter((e) => s.vehicles[e.vehicleId]?.type === "EMERGENCY");
-    const ids = new Set<string>();
-    s.emergencyQueue = candidates
-      .filter((e) => {
-        if (ids.has(e.vehicleId)) return false;
-        ids.add(e.vehicleId);
-        return true;
-      })
-      .map(({ vehicleId, direction, arrivedAt }) => ({
-        vehicleId,
-        direction,
-        arrivedAt,
-      }));
-    s.activeEmergency = null;
-    if (s.manual && s.manual.expires <= now) s.manual = null;
-    s.mode = "DEGRADED";
-    s.controller = "UNKNOWN";
-    s.stage = "ALL_RED";
-    s.deadline = null;
-    s.pending = null;
-    s.pendingSentAt = null;
-    send(reds());
-    log("RECOVERY_BOOT");
-  } else if (input.type === "TICK") {
-    if (
-      s.pendingCommand &&
-      s.pendingSentAt !== null &&
-      now - s.pendingSentAt >= (s.config.ack_timeout_ms ?? 5000)
-    ) {
-      s.mode = "DEGRADED";
-      s.pending = null;
-      s.stage = "ALL_RED";
-      s.deadline = null;
-      s.controller = "UNKNOWN";
-      send(reds());
-      log("ACK_TIMEOUT");
-    }
-    if (s.mode === "MANUAL" && s.manual && now >= s.manual.expires) {
-      s.manual = null;
-      s.mode = "AUTOMATIC";
-      log("MANUAL_EXPIRED");
-      if (s.stage === "GREEN") {
-        const other = s.active === "NS" ? "EW" : "NS";
-        if (
-          DIRECTIONS.some(
-            (d) => phaseOf(d, s.config) === other && s.queues[d] > 0,
-          )
-        )
-          transition(s, other, now, send);
-      }
-    }
+
+/** Called when the controller confirms the pending command. Stage timers start here. */
+function onConfirmed(ctx: Ctx, stage: Stage) {
+  const s = ctx.s;
+  const c = s.config;
+  if (stage === "YELLOW") s.stageEndsAt = ctx.now + c.yellow_ms;
+  else if (stage === "ALL_RED") {
+    s.stageEndsAt = ctx.now + c.all_red_ms;
+    if (s.mode === "DEGRADED") recoverFromFailsafe(ctx);
+  } else {
+    s.greenSince = ctx.now;
+    s.stageEndsAt = ctx.now + c.min_green_ms;
+    const e = s.emergency.active;
     if (
       s.mode === "EMERGENCY" &&
-      s.activeEmergency &&
-      s.activeEmergency.expires !== null &&
-      now >= s.activeEmergency.expires
-    ) {
-      log("EMERGENCY_MAX_HOLD", s.activeEmergency);
-      s.activeEmergency = null;
-      const next = s.emergencyQueue.shift();
-      if (next) {
-        s.activeEmergency = { ...next, expires: null };
-        transition(s, phaseOf(next.direction, s.config), now, send);
-      } else {
-        s.mode = s.manual && s.manual.expires > now ? "MANUAL" : "AUTOMATIC";
-        if (s.mode === "AUTOMATIC") s.manual = null;
-        else if (s.manual && phaseOf(s.manual.direction, s.config) !== s.active)
-          transition(s, phaseOf(s.manual.direction, s.config), now, send);
-      }
-    }
-    if (
-      s.mode !== "DEGRADED" &&
-      s.deadline !== null &&
-      now >= s.deadline &&
-      !s.pendingCommand
-    ) {
-      if (s.stage === "YELLOW") {
-        s.stage = "ALL_RED";
-        s.deadline = null;
-        send(reds());
-      } else if (s.stage === "ALL_RED") {
-        s.stage = "GREEN";
-        s.active = s.pending ?? s.active;
-        s.pending = null;
-        s.deadline = null;
-        s.greenSince = now;
-        send(greens(s.active, s.config));
-      } else if (s.stage === "GREEN" && s.mode === "AUTOMATIC") {
-        const other = s.active === "NS" ? "EW" : "NS";
-        const w = { ...DEFAULT_WEIGHTS, ...s.config.weights };
-        const currentCount = DIRECTIONS.filter(
-          (d) => phaseOf(d, s.config) === s.active,
-        ).reduce((n, d) => n + s.queues[d], 0);
-        const otherVehicles = Object.values(s.vehicles).filter(
-          (v) => phaseOf(v.direction, s.config) === other,
-        );
-        const otherCount = otherVehicles.length;
-        const maxed = now - s.greenSince >= s.config.max_green_ms;
-        const starved = otherVehicles.some(
-          (v) => now - v.arrivedAt >= w.starvation_threshold_ms,
-        );
-        const switchNow =
-          otherCount > 0 &&
-          (currentCount === 0 ||
-            maxed ||
-            starved ||
-            (now - s.greenSince >= s.config.min_green_ms &&
-              phaseScore(s, other, now) >
-                phaseScore(s, s.active, now) + w.hysteresis));
-        if (switchNow) transition(s, other, now, send);
-        else s.deadline = now + s.config.min_green_ms;
-      }
-    }
+      e &&
+      PHASE_OF[e.direction] === s.activePhase &&
+      e.holdUntil === null
+    )
+      e.holdUntil = ctx.now + c.max_emergency_hold_ms;
   }
-  s.version++;
-  invariant(s);
-  return { state: s, effects };
 }
+
+function advanceStage(ctx: Ctx) {
+  const s = ctx.s;
+  if (s.controller.pending) return; // nothing moves until the last command is confirmed
+  if (s.stageEndsAt === null || ctx.now < s.stageEndsAt) return;
+  if (s.stage === "YELLOW") {
+    s.stage = "ALL_RED";
+    s.stageEndsAt = null;
+    send(ctx, allRed(), "CLEARANCE_ALL_RED");
+  } else if (s.stage === "ALL_RED" && s.mode !== "DEGRADED") {
+    const from = s.activePhase;
+    s.activePhase = s.nextPhase ?? s.activePhase;
+    s.nextPhase = null;
+    s.stage = "GREEN";
+    s.stageEndsAt = null;
+    send(ctx, greensFor(s, s.activePhase), from === s.activePhase ? "GREEN_RESUME" : "GREEN_NEW_PHASE");
+  }
+}
+
+/** Automatic scheduling. Runs only on a confirmed green after min green has elapsed. */
+function schedule(ctx: Ctx) {
+  const s = ctx.s;
+  if (
+    s.mode !== "AUTOMATIC" ||
+    s.stage !== "GREEN" ||
+    s.controller.pending ||
+    s.greenSince === null ||
+    ctx.now - s.greenSince < s.config.min_green_ms
+  )
+    return;
+  const other = opposite(s.activePhase);
+  const scores = phaseScores(s, ctx.now);
+  if (scores[other].vehicles === 0) return; // never switch toward an empty phase
+  const greenFor = ctx.now - s.greenSince;
+  const reason =
+    scores[s.activePhase].vehicles === 0
+      ? "QUEUE_EMPTY"
+      : greenFor >= s.config.max_green_ms
+        ? "MAX_GREEN"
+        : scores[other].starving
+          ? "STARVATION"
+          : scores[other].total >
+              scores[s.activePhase].total + s.config.weights.hysteresis
+            ? "SCORE"
+            : null;
+  if (reason)
+    beginChange(ctx, other, reason, {
+      scores: { NS: scores.NS.total, EW: scores.EW.total },
+      green_for_ms: greenFor,
+    });
+}
+
+/* ---------------------------------------------------------------- failsafe */
+
+function enterFailsafe(ctx: Ctx, reason: string, detail: Record<string, unknown>) {
+  const s = ctx.s;
+  const already = s.mode === "DEGRADED";
+  s.mode = "DEGRADED";
+  s.stage = "ALL_RED";
+  s.stageEndsAt = null;
+  s.nextPhase = null;
+  s.greenSince = null;
+  if (s.emergency.active) {
+    const { vehicleId, direction, arrivedAt } = s.emergency.active;
+    s.emergency.queue.unshift({ vehicleId, direction, arrivedAt });
+    s.emergency.active = null;
+  }
+  if (!already || !s.failsafe) {
+    s.failsafe = { reason, since: ctx.now, retries: 0, retryAt: null };
+    ctx.log({ type: "FAILSAFE_ENTERED", detail: { reason, ...detail } });
+    send(ctx, allRed(), "FAILSAFE");
+    return;
+  }
+  // Already in fail-safe and the all-red command failed too: back off instead of hammering.
+  s.failsafe.reason = reason;
+  s.failsafe.retries += 1;
+  const delay = Math.min(
+    s.config.ack_timeout_ms * 2 ** (s.failsafe.retries - 1),
+    60_000,
+  );
+  s.failsafe.retryAt = ctx.now + delay;
+  ctx.log({
+    type: "FAILSAFE_RETRY_SCHEDULED",
+    detail: { reason, attempt: s.failsafe.retries, retry_in_ms: delay, ...detail },
+  });
+}
+
+/** All-red confirmed while DEGRADED: the junction is provably safe again. Pick what runs next. */
+function recoverFromFailsafe(ctx: Ctx) {
+  const s = ctx.s;
+  const f = s.failsafe;
+  ctx.log({
+    type: "FAILSAFE_CLEARED",
+    detail: {
+      reason: f?.reason ?? null,
+      duration_ms: f ? ctx.now - f.since : null,
+      retries: f?.retries ?? 0,
+    },
+  });
+  s.failsafe = null;
+  const next = s.emergency.queue.shift();
+  if (next) {
+    s.mode = "EMERGENCY";
+    s.emergency.active = { ...next, since: ctx.now, holdUntil: null };
+    s.nextPhase = PHASE_OF[next.direction];
+    ctx.log({
+      type: "EMERGENCY_PREEMPTION_STARTED",
+      direction: next.direction,
+      vehicleId: next.vehicleId,
+      detail: { phase: s.nextPhase, after: "FAILSAFE_RECOVERY" },
+    });
+  } else if (s.manual && s.manual.expiresAt > ctx.now) {
+    s.mode = "MANUAL";
+    s.nextPhase = s.manual.phase;
+  } else {
+    s.manual = null;
+    s.mode = "AUTOMATIC";
+    const scores = phaseScores(s, ctx.now);
+    s.nextPhase =
+      scores.EW.total > scores.NS.total
+        ? "EW"
+        : scores.NS.total > scores.EW.total
+          ? "NS"
+          : s.activePhase;
+  }
+}
+
+/* --------------------------------------------------------------- emergency */
+
+function activateEmergency(ctx: Ctx, e: EmergencyRequest) {
+  const s = ctx.s;
+  const phase = PHASE_OF[e.direction];
+  s.mode = "EMERGENCY";
+  s.emergency.active = { ...e, since: ctx.now, holdUntil: null };
+  ctx.log({
+    type: "EMERGENCY_PREEMPTION_STARTED",
+    direction: e.direction,
+    vehicleId: e.vehicleId,
+    detail: { phase, manual_suspended: s.manual !== null },
+  });
+  if (s.stage === "GREEN" && s.activePhase === phase) {
+    // Already green for the emergency. Start the hold now if that green is confirmed.
+    if (s.greenSince !== null)
+      s.emergency.active.holdUntil = ctx.now + s.config.max_emergency_hold_ms;
+  } else beginChange(ctx, phase, "EMERGENCY", { vehicle_id: e.vehicleId });
+}
+
+function requestEmergency(ctx: Ctx, vehicleId: string, direction: Direction) {
+  const s = ctx.s;
+  const e = { vehicleId, direction, arrivedAt: ctx.now };
+  if (s.mode === "DEGRADED" || s.emergency.active) {
+    s.emergency.queue.push(e);
+    ctx.log({
+      type: "EMERGENCY_QUEUED",
+      direction,
+      vehicleId,
+      detail: {
+        reason: s.mode === "DEGRADED" ? "FAILSAFE_ACTIVE" : "ANOTHER_EMERGENCY_ACTIVE",
+        position: s.emergency.queue.length,
+      },
+    });
+    return;
+  }
+  activateEmergency(ctx, e);
+}
+
+function endEmergency(ctx: Ctx, why: "CLEARED" | "MAX_HOLD") {
+  const s = ctx.s;
+  const e = s.emergency.active!;
+  ctx.log({
+    type: "EMERGENCY_PREEMPTION_ENDED",
+    direction: e.direction,
+    vehicleId: e.vehicleId,
+    detail: { reason: why, held_ms: ctx.now - e.since },
+  });
+  s.emergency.active = null;
+  const next = s.emergency.queue.shift();
+  if (next) return activateEmergency(ctx, next);
+  if (s.manual && s.manual.expiresAt > ctx.now) {
+    s.mode = "MANUAL";
+    ctx.log({
+      type: "MANUAL_OVERRIDE_RESUMED",
+      direction: s.manual.direction,
+      detail: { expires_at: s.manual.expiresAt },
+    });
+    beginChange(ctx, s.manual.phase, "MANUAL");
+  } else {
+    s.manual = null;
+    s.mode = "AUTOMATIC";
+  }
+}
+
+/* ---------------------------------------------------------------- telemetry */
+
+function onArrival(ctx: Ctx, i: TelemetryInput) {
+  const s = ctx.s;
+  const present = s.vehicles[i.vehicleId];
+  const gone = s.departed[i.vehicleId];
+  const base = { direction: i.direction, vehicleId: i.vehicleId };
+  if (present) {
+    if (i.sequence <= present.sequence) {
+      ctx.outcome = "STALE";
+      ctx.log({ type: "TELEMETRY_STALE", ...base, detail: { event: i.type, sequence_no: i.sequence, last_sequence_no: present.sequence } });
+    } else {
+      present.sequence = i.sequence;
+      ctx.outcome = "REPEATED_ARRIVAL";
+      ctx.log({ type: "ARRIVAL_REPEATED", ...base, detail: { sequence_no: i.sequence } });
+    }
+    return;
+  }
+  if (gone && i.sequence <= gone.sequence) {
+    ctx.outcome = "STALE";
+    ctx.log({ type: "LATE_ARRIVAL_IGNORED", ...base, detail: { sequence_no: i.sequence, cleared_sequence_no: gone.sequence } });
+    return;
+  }
+  delete s.departed[i.vehicleId];
+  s.vehicles[i.vehicleId] = {
+    direction: i.direction,
+    type: i.vehicleType,
+    sequence: i.sequence,
+    arrivedAt: ctx.now,
+  };
+  ctx.log({
+    type: "VEHICLE_ARRIVED",
+    ...base,
+    detail: { vehicle_type: i.vehicleType, sequence_no: i.sequence, queue_after: countQueues(s.vehicles)[i.direction] },
+  });
+  if (i.vehicleType === "EMERGENCY") requestEmergency(ctx, i.vehicleId, i.direction);
+}
+
+function onCleared(ctx: Ctx, i: TelemetryInput) {
+  const s = ctx.s;
+  const present = s.vehicles[i.vehicleId];
+  const gone = s.departed[i.vehicleId];
+  const base = { direction: i.direction, vehicleId: i.vehicleId };
+  if (present) {
+    if (i.sequence <= present.sequence) {
+      ctx.outcome = "STALE";
+      ctx.log({ type: "TELEMETRY_STALE", ...base, detail: { event: i.type, sequence_no: i.sequence, last_sequence_no: present.sequence } });
+      return;
+    }
+    delete s.vehicles[i.vehicleId];
+    s.departed[i.vehicleId] = { sequence: i.sequence, at: ctx.now };
+    ctx.passages.push({
+      vehicleId: i.vehicleId,
+      direction: present.direction,
+      vehicleType: present.type,
+      arrivedAt: present.arrivedAt,
+      clearedAt: ctx.now,
+    });
+    ctx.log({
+      type: "VEHICLE_CLEARED",
+      direction: present.direction,
+      vehicleId: i.vehicleId,
+      detail: { vehicle_type: present.type, sequence_no: i.sequence, wait_ms: ctx.now - present.arrivedAt },
+    });
+    if (s.emergency.active?.vehicleId === i.vehicleId) endEmergency(ctx, "CLEARED");
+    else if (s.emergency.queue.some((e) => e.vehicleId === i.vehicleId)) {
+      s.emergency.queue = s.emergency.queue.filter((e) => e.vehicleId !== i.vehicleId);
+      ctx.log({ type: "EMERGENCY_DEQUEUED", ...base, detail: { reason: "CLEARED_WHILE_QUEUED" } });
+    }
+    return;
+  }
+  if (gone && i.sequence <= gone.sequence) {
+    ctx.outcome = "STALE";
+    ctx.log({ type: "TELEMETRY_STALE", ...base, detail: { event: i.type, sequence_no: i.sequence, last_sequence_no: gone.sequence } });
+    return;
+  }
+  // Clear arrived before its arrival: remember it so the late arrival can't create a phantom vehicle.
+  s.departed[i.vehicleId] = { sequence: i.sequence, at: ctx.now };
+  ctx.outcome = "CLEARED_BEFORE_ARRIVAL";
+  ctx.log({ type: "CLEAR_BEFORE_ARRIVAL", ...base, detail: { sequence_no: i.sequence } });
+}
+
+/* ----------------------------------------------------------------- operator */
+
+function onManual(ctx: Ctx, i: Extract<Input, { type: "MANUAL_GREEN_REQUEST" }>) {
+  const s = ctx.s;
+  const detail = { command: i.type, direction: i.direction, operator_id: i.operatorId ?? null };
+  if (!s.config.approaches.includes(i.direction))
+    return ctx.reject("UNKNOWN_APPROACH", `${s.config.name} has no ${i.direction} approach`, detail);
+  if (s.mode === "DEGRADED")
+    return ctx.reject("FAILSAFE_ACTIVE", "Manual control is locked while the junction is in fail-safe", detail);
+  if (s.mode === "EMERGENCY")
+    return ctx.reject("EMERGENCY_ACTIVE", "Emergency preemption has priority over manual control", detail);
+  const ttl = i.ttlMs ?? s.config.manual_override_ttl_ms;
+  const phase = PHASE_OF[i.direction];
+  const previous = s.manual;
+  s.manual = { direction: i.direction, phase, operatorId: i.operatorId ?? null, expiresAt: ctx.now + ttl };
+  s.mode = "MANUAL";
+  ctx.outcome = "ACCEPTED";
+  if (previous)
+    ctx.log({
+      type: "MANUAL_OVERRIDE_SUPERSEDED",
+      direction: previous.direction,
+      detail: {
+        previous_operator: previous.operatorId,
+        previous_direction: previous.direction,
+        replaced_by: i.operatorId ?? null,
+      },
+    });
+  ctx.log({
+    type: "MANUAL_OVERRIDE_ACCEPTED",
+    direction: i.direction,
+    detail: { phase, ttl_ms: ttl, operator_id: i.operatorId ?? null, expires_at: s.manual.expiresAt },
+  });
+  beginChange(ctx, phase, "MANUAL");
+}
+
+function onReturnToAutomatic(ctx: Ctx, i: Extract<Input, { type: "RETURN_TO_AUTOMATIC" }>) {
+  const s = ctx.s;
+  const detail = { command: i.type, operator_id: i.operatorId ?? null };
+  if (s.mode === "DEGRADED")
+    return ctx.reject("FAILSAFE_ACTIVE", "Fail-safe clears itself once the controller confirms all-red", detail);
+  if (s.mode === "EMERGENCY") {
+    if (!s.manual) {
+      ctx.outcome = "NOOP";
+      ctx.log({ type: "RETURN_TO_AUTOMATIC_NOOP", detail: { ...detail, note: "emergency continues; returns to automatic when it ends" } });
+      return;
+    }
+    s.manual = null;
+    ctx.outcome = "ACCEPTED";
+    ctx.log({ type: "MANUAL_OVERRIDE_CANCELLED", detail: { ...detail, note: "suspended override dropped; emergency continues" } });
+    return;
+  }
+  if (s.mode === "AUTOMATIC") {
+    ctx.outcome = "NOOP";
+    ctx.log({ type: "RETURN_TO_AUTOMATIC_NOOP", detail });
+    return;
+  }
+  s.manual = null;
+  s.mode = "AUTOMATIC";
+  ctx.outcome = "ACCEPTED";
+  ctx.log({ type: "RETURN_TO_AUTOMATIC", detail });
+}
+
+/* --------------------------------------------------------------- controller */
+
+function onControllerResponse(ctx: Ctx, i: Extract<Input, { type: "CONTROLLER_RESPONSE" }>) {
+  const s = ctx.s;
+  const p = s.controller.pending;
+  if (!p || p.id !== i.commandId) {
+    ctx.outcome = "STALE";
+    ctx.log({
+      type: "STALE_CONTROLLER_RESPONSE",
+      commandId: i.commandId,
+      detail: { result: i.result, pending_command_id: p?.id ?? null },
+    });
+    return;
+  }
+  s.controller.pending = null;
+  s.controller.lastResponseAt = ctx.now;
+  if (i.result !== "ACK") {
+    ctx.commandUpdates.push({ commandId: p.id, status: i.result === "NACK" ? "NACKED" : "OFFLINE" });
+    s.controller.status = i.result === "OFFLINE" ? "OFFLINE" : "ONLINE";
+    ctx.log({ type: `CONTROLLER_${i.result}`, commandId: p.id, detail: { stage: p.stage, latency_ms: ctx.now - p.sentAt } });
+    enterFailsafe(ctx, i.result === "NACK" ? "CONTROLLER_NACK" : "CONTROLLER_OFFLINE", { command_id: p.id });
+    return;
+  }
+  const reported = i.reported ?? p.signals;
+  s.controller.status = "ONLINE";
+  s.actual = reported;
+  ctx.commandUpdates.push({ commandId: p.id, status: "ACKED" });
+  if (!sameSignals(reported, p.signals)) {
+    ctx.log({
+      type: "SIGNAL_MISMATCH",
+      commandId: p.id,
+      detail: { commanded: p.signals, reported, conflicting_greens_reported: hasConflictingGreens(reported) },
+    });
+    enterFailsafe(ctx, "SIGNAL_MISMATCH", { command_id: p.id });
+    return;
+  }
+  ctx.log({ type: "CONTROLLER_ACK", commandId: p.id, detail: { stage: p.stage, latency_ms: ctx.now - p.sentAt } });
+  onConfirmed(ctx, p.stage);
+}
+
+/* --------------------------------------------------------------------- tick */
+
+function onTick(ctx: Ctx) {
+  const s = ctx.s;
+  const c = s.config;
+  const p = s.controller.pending;
+  if (p && ctx.now - p.sentAt >= c.ack_timeout_ms) {
+    s.controller.pending = null;
+    s.controller.status = "UNKNOWN";
+    ctx.commandUpdates.push({ commandId: p.id, status: "TIMED_OUT" });
+    ctx.log({ type: "CONTROLLER_TIMEOUT", commandId: p.id, detail: { stage: p.stage, waited_ms: ctx.now - p.sentAt } });
+    enterFailsafe(ctx, "ACK_TIMEOUT", { command_id: p.id });
+  }
+
+  if (s.mode === "DEGRADED" && s.failsafe?.retryAt != null && !s.controller.pending && ctx.now >= s.failsafe.retryAt) {
+    s.failsafe.retryAt = null;
+    send(ctx, allRed(), "FAILSAFE_RETRY");
+  }
+
+  if (s.manual && ctx.now >= s.manual.expiresAt) {
+    ctx.log({ type: "MANUAL_OVERRIDE_EXPIRED", direction: s.manual.direction, detail: { operator_id: s.manual.operatorId, while_mode: s.mode } });
+    s.manual = null;
+    if (s.mode === "MANUAL") s.mode = "AUTOMATIC";
+  }
+
+  const e = s.emergency.active;
+  if (s.mode === "EMERGENCY" && e?.holdUntil != null && ctx.now >= e.holdUntil) {
+    ctx.log({ type: "EMERGENCY_MAX_HOLD_REACHED", direction: e.direction, vehicleId: e.vehicleId, detail: { max_hold_ms: c.max_emergency_hold_ms } });
+    endEmergency(ctx, "MAX_HOLD");
+  }
+
+  advanceStage(ctx);
+  schedule(ctx);
+
+  for (const [id, d] of Object.entries(s.departed))
+    if (ctx.now - d.at > c.departed_retention_ms) delete s.departed[id];
+}
+
+/* ----------------------------------------------------------------- recover */
+
+/** Process start: actual signals are unknown, so force a confirmed all-red before anything else. */
+function onRecover(ctx: Ctx) {
+  const s = ctx.s;
+  const before = { mode: s.mode, stage: s.stage, active_phase: s.activePhase, next_phase: s.nextPhase };
+  if (s.controller.pending) {
+    ctx.commandUpdates.push({ commandId: s.controller.pending.id, status: "ABANDONED" });
+    s.controller.pending = null;
+  }
+  if (s.emergency.active) {
+    const { vehicleId, direction, arrivedAt } = s.emergency.active;
+    s.emergency.queue.unshift({ vehicleId, direction, arrivedAt });
+    s.emergency.active = null;
+  }
+  // Emergency entries whose vehicle is gone are dropped; a restart must not resurrect them.
+  s.emergency.queue = s.emergency.queue.filter((q) => s.vehicles[q.vehicleId]?.type === "EMERGENCY");
+  const reason = s.failsafe?.reason === "COMMISSIONING" ? "COMMISSIONING" : "PROCESS_RESTART";
+  s.mode = "DEGRADED";
+  s.stage = "ALL_RED";
+  s.stageEndsAt = null;
+  s.nextPhase = null;
+  s.greenSince = null;
+  s.controller.status = "UNKNOWN";
+  s.failsafe = { reason, since: ctx.now, retries: 0, retryAt: null };
+  ctx.log({
+    type: "RECOVERY_STARTED",
+    detail: { reason, previous: before, vehicles_present: Object.keys(s.vehicles).length, manual_kept: s.manual !== null },
+  });
+  send(ctx, allRed(), "RECOVERY");
+}
+
+/* ------------------------------------------------------------------- decide */
+
+export function decide(prev: JunctionState, input: Input, now: number): Decision {
+  const s = structuredClone(prev);
+  const ctx = new Ctx(s, now);
+
+  switch (input.type) {
+    case "VEHICLE_ARRIVED":
+    case "VEHICLE_CLEARED":
+      if (!s.config.approaches.includes(input.direction)) {
+        ctx.reject(
+          "UNKNOWN_APPROACH",
+          `${s.config.name} has no ${input.direction} approach`,
+          { event: input.type, vehicle_id: input.vehicleId, direction: input.direction },
+          "TELEMETRY_REJECTED",
+        );
+        break;
+      }
+      if (input.type === "VEHICLE_ARRIVED") onArrival(ctx, input);
+      else onCleared(ctx, input);
+      break;
+    case "MANUAL_GREEN_REQUEST":
+      onManual(ctx, input);
+      break;
+    case "RETURN_TO_AUTOMATIC":
+      onReturnToAutomatic(ctx, input);
+      break;
+    case "CONTROLLER_RESPONSE":
+      onControllerResponse(ctx, input);
+      break;
+    case "TICK":
+      onTick(ctx);
+      break;
+    case "RECOVER":
+      onRecover(ctx);
+      break;
+  }
+
+  s.queues = countQueues(s.vehicles);
+  assertSafe(prev, s);
+
+  const changed =
+    ctx.audit.length > 0 ||
+    ctx.effects.length > 0 ||
+    JSON.stringify(s) !== JSON.stringify(prev);
+  if (changed) s.version = prev.version + 1;
+
+  return {
+    state: changed ? s : prev,
+    changed,
+    outcome: ctx.outcome,
+    rejection: ctx.rejection,
+    modeBefore: prev.mode,
+    audit: ctx.audit,
+    effects: ctx.effects,
+    commandUpdates: ctx.commandUpdates,
+    passages: ctx.passages,
+  };
+}
+
+/** Directions whose desired and actual aspects differ right now. */
+export const unsyncedApproaches = (s: JunctionState): Direction[] =>
+  DIRECTIONS.filter((d) => s.desired[d] !== s.actual[d]);

@@ -4,3 +4,6 @@ frontend/dist/
 *.tsbuildinfo
 factory.db*
 .env
+
+# SQLite data (backend/data/interlock.db and its WAL files)
+data/
