@@ -26,9 +26,9 @@
 
 <br>
 
-<img src="docs/images/console-overview.png" alt="Operator console showing Junction A in automatic control: plan view with confirmed lamps and queued vehicles, traffic simulation and manual override panels, the simulated PLC's command log and live scheduler scores" width="100%">
+<img src="docs/images/console-overview.png" alt="Operator console, Operate view: junction tabs, the four view tabs, the status strip, Junction A's plan view with confirmed lamps and queued vehicles, and the traffic simulation and manual override panels" width="100%">
 
-<sub>The operator console during automatic control. A lit lamp is what the controller confirmed; a caret is what the server commanded.</sub>
+<sub>The Operate view during automatic control. A lit lamp is what the controller confirmed; a caret is what the server commanded.</sub>
 
 </div>
 
@@ -151,16 +151,16 @@ Open **[http://localhost:5173](http://localhost:5173)**. It requires **Node.js 2
 <table>
 <tr>
 <td width="50%" valign="top">
-<img src="docs/images/emergency-preemption.png" alt="Emergency preemption on Junction A: amber banner, emergency vehicle on NORTH, N/S green, manual override buttons locked, scheduler paused">
+<img src="docs/images/emergency-preemption.png" alt="Operate view during emergency preemption on Junction A: amber banner, emergency vehicle marked E on NORTH, N/S green, manual override buttons locked">
 </td>
 <td width="50%" valign="top">
-<img src="docs/images/journal-and-stats.png" alt="Signals table, last-60-minutes statistics and the append-only event journal with filters and the verify hash chain link">
+<img src="docs/images/signals-and-controller.png" alt="Signals and controller view: commanded vs confirmed signals per approach, scheduler scores broken down by term, the PLC simulator's behaviours and its command log with round-trip times">
 </td>
 </tr>
 <tr>
 <td valign="top">
 
-**Emergency preemption.** An emergency vehicle arrives on NORTH:
+**Operate: emergency preemption.** An emergency vehicle arrives on NORTH:
 - the banner turns amber;
 - the junction tab shows `EMRG`;
 - manual override locks;
@@ -171,7 +171,27 @@ The scheduler pauses until the vehicle clears or its 2-minute hold runs out.
 </td>
 <td valign="top">
 
-**Signals, statistics and journal.** Every approach shows its commanded and confirmed state side by side. Statistics are SQL aggregates over the last 60 minutes. Every decision lands in the append-only journal, which you can filter, page and verify.
+**Signals & controller.** Every approach shows its commanded and confirmed state side by side. The scheduler shows both phases' scores broken down by term. The simulated PLC can be switched between six behaviours, and its command log shows each command's status and round-trip time.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+<img src="docs/images/journal-and-stats.png" alt="Journal and stats view: the append-only event journal with event, approach and mode filters and the verify hash chain link, beside last-60-minutes statistics">
+</td>
+<td valign="top">
+<img src="docs/images/stress-test.png" alt="Stress test view: five concurrent requests with their HTTP results, seven passing checks, and the plan view showing the emergency's clearance in progress">
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**Journal & stats.** Every decision lands in the append-only journal, which you can filter by event, approach and mode, page and verify. Here it shows an operator's `RETURN_TO_AUTOMATIC` (MAN→AUTO). Statistics are SQL aggregates over the last 60 minutes.
+
+</td>
+<td valign="top">
+
+**Stress test.** One click sends five requests at once: a truck arrival, an emergency, a manual green on the crossing phase, the same truck event again, and an older clear. Seven checks then read the result back. Here the manual request was refused (409 `EMERGENCY_ACTIVE`), the duplicate and the stale clear changed nothing, and the junction is clearing through yellow for the emergency.
 
 </td>
 </tr>
@@ -206,7 +226,7 @@ The scheduler pauses until the vehicle clears or its 2-minute hold runs out.
 
 </td>
 <td width="260" valign="top">
-<img src="docs/images/mobile.png" alt="The console on a 390 px wide phone: header, status banner, mode tiles and plan view stacked in one column" width="240">
+<img src="docs/images/mobile.png" alt="The console on a 390 px wide phone: header, status banner, short view tabs, mode tiles and plan view stacked in one column" width="240">
 </td>
 </tr>
 </table>
@@ -566,13 +586,13 @@ In order:
 ## 6. AI / Tool Usage
 
 > [!IMPORTANT]
-> At first I've designed some of the interfaces myself. Then I've used claude code for the backend and frontend integration. After that once its done, I've done the testing part by using codex and copilot. 
+> At first I've designed some of the interfaces myself. Then I've used Claude Code for the backend and frontend integration. After that once it's done, I've done the testing part by using Codex and Copilot. 
 
-- [X] **Claude Code (Anthropic)** was used for the second pass:a gap analysis against the brief;
+- [X] **Claude Code (Anthropic)** was used for the second pass: a gap analysis against the brief;
 
   restructuring the backend into domain / application / infra / http layers;
 
-  the SQLite schema, migrations, hash-chained audit log and crash recovery;g
+  the SQLite schema, migrations, hash-chained audit log and crash recovery;
 
   the simulated PLC and the test suite;
 

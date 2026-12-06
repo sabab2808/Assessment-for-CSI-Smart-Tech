@@ -92,7 +92,8 @@ function SignalHead({ dir, actual, desired }: { dir: Direction; actual: Signal; 
 function Vehicles({ dir, vehicles, ghosts }: { dir: Direction; vehicles: PresentVehicle[]; ghosts: VehicleType[] }) {
   const g = GEOM[dir];
   const all = [...vehicles.map((v) => ({ type: v.vehicle_type, ghost: false, id: v.vehicle_id })), ...ghosts.map((t, i) => ({ type: t, ghost: true, id: `ghost-${i}` }))];
-  const room = (dir === "NORTH" || dir === "WEST" ? BOX.a : 360 - BOX.b) - 30;
+  // NORTH and SOUTH have their arm label at the far end of the lane, so their queue (and its "+n" count) stops short of it.
+  const room = (dir === "NORTH" || dir === "WEST" ? BOX.a : 360 - BOX.b) - 30 - (dir === "NORTH" || dir === "SOUTH" ? 12 : 0);
   let offset = 0;
   const shown: ReactElement[] = [];
   let hidden = 0;
@@ -115,12 +116,20 @@ function Vehicles({ dir, vehicles, ghosts }: { dir: Direction; vehicles: Present
     );
     offset += len + 4;
   }
+  // The "+n" count goes just past the last vehicle shown (4 px gap), never on top of it.
   const end = g.slot(offset, 0);
+  const placements: Record<Direction, { x: number; y: number; anchor: "start" | "middle" | "end" }> = {
+    NORTH: { x: end.x + W / 2, y: end.y, anchor: "middle" },
+    SOUTH: { x: end.x + W / 2, y: end.y + 9, anchor: "middle" },
+    EAST: { x: end.x, y: end.y + W / 2 + 4, anchor: "start" },
+    WEST: { x: end.x, y: end.y + W / 2 + 4, anchor: "end" },
+  };
+  const count = placements[dir];
   return (
     <g>
       {shown}
       {hidden > 0 && (
-        <text x={end.x + (dir === "EAST" || dir === "WEST" ? 0 : W / 2)} y={end.y + (dir === "EAST" || dir === "WEST" ? W / 2 + 4 : 0)} className="overflow" textAnchor="middle">
+        <text x={count.x} y={count.y} className="overflow" textAnchor={count.anchor}>
           +{hidden}
         </text>
       )}
