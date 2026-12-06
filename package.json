@@ -10,6 +10,7 @@
   ],
   "scripts": {
     "dev": "concurrently -k -n api,ui -c gray,blue \"npm:dev -w backend\" \"npm:dev -w frontend\"",
+    "dev:demo": "npm run dev:demo -w frontend",
     "build": "npm run build -w backend && npm run build -w frontend",
     "start": "npm run start -w backend",
     "test": "npm test -w backend",

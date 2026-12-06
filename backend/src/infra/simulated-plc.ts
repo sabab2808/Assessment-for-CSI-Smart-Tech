@@ -21,7 +21,7 @@ import {
  */
 export class SimulatedPlc implements ControllerPort {
   private outputs = new Map<string, Signals>();
-  private timers = new Set<NodeJS.Timeout>();
+  private timers = new Set<ReturnType<typeof setTimeout>>();
   private closed = false;
 
   constructor(
@@ -42,7 +42,7 @@ export class SimulatedPlc implements ControllerPort {
         this.timers.delete(t);
         if (!this.closed) fn();
       }, ms);
-      t.unref?.();
+      (t as { unref?: () => void }).unref?.();
       this.timers.add(t);
     };
     const apply = () => {

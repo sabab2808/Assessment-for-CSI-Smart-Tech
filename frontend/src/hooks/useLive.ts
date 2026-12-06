@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "../api/client";
+import { DEMO, api } from "../api/client";
 import type { Junction } from "../api/types";
 
 export type Transport = "connecting" | "live" | "polling" | "offline";
@@ -19,6 +19,9 @@ const STREAM_SILENCE_MS = 12_000;
  * STREAM_SILENCE_MS as dead, falls back to polling and opens a new one. It also
  * reopens a stream the browser has given up on (a non-200 reply closes an
  * EventSource for good).
+ *
+ * In the in-browser demo there is no network: the page subscribes to the in-page interlock directly,
+ * which pushes on every committed change just as the stream does.
  */
 export function useLiveJunction(id: string | null) {
   const [junction, setJunction] = useState<Junction | null>(null);
@@ -59,6 +62,25 @@ export function useLiveJunction(id: string | null) {
       setTransport((t) => (t === "live" || t === "connecting" ? "polling" : t));
       startPolling();
     };
+
+    if (DEMO) {
+      let unsubscribe: (() => void) | undefined;
+      api
+        .watch(id, (j) => {
+          if (closed) return;
+          accept(j);
+          setTransport("live");
+        })
+        .then((u) => (closed ? u() : (unsubscribe = u)))
+        .catch(() => {
+          if (!closed) degrade();
+        });
+      return () => {
+        closed = true;
+        unsubscribe?.();
+        stopPolling();
+      };
+    }
 
     let es: EventSource;
     let heardAt = 0;

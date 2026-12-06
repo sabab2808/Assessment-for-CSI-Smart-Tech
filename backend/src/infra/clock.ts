@@ -1,5 +1,3 @@
-import { performance } from "node:perf_hooks";
-
 /**
  * The interlock's time source: epoch milliseconds that always advance at the
  * real rate, whatever happens to the system clock.
@@ -12,6 +10,9 @@ import { performance } from "node:perf_hooks";
  * once, at boot, avoids both. Readings stay close to wall time so they can be
  * persisted and shown; any drift is bounded by the OS clock and is reset by
  * the next restart, when persisted deadlines are discarded anyway (RECOVER).
+ *
+ * performance.now() is the global monotonic clock in both Node and browsers,
+ * so the in-browser demo uses this same time source.
  */
 export function steadyClock(
   wall: () => number = Date.now,

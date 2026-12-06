@@ -7,47 +7,27 @@ import {
   type JunctionState,
   type Mode,
 } from "../domain/engine.js";
-import type { CommitMeta, ControllerProfile } from "../application/ports.js";
+import {
+  STATS_EVENT_TYPES,
+  VersionConflict,
+  type AuditRow,
+  type CommandLogRow,
+  type CommitMeta,
+  type ControllerProfile,
+  type HistoryFilter,
+  type JunctionStats,
+  type SeenCommand,
+  type SeenTelemetry,
+  type StorePort,
+} from "../application/ports.js";
+import { GENESIS, chainInput } from "./audit-chain.js";
 import { transaction, type Db } from "./database.js";
 
-export class VersionConflict extends Error {
-  constructor(junctionId: string) {
-    super(`State of ${junctionId} changed underneath this writer`);
-    this.name = "VersionConflict";
-  }
-}
-
-export interface HistoryFilter {
-  event_type?: string[];
-  direction?: string;
-  mode?: string;
-  vehicle_id?: string;
-  from?: number;
-  to?: number;
-  cursor?: number;
-  limit: number;
-}
-
-export interface AuditRow {
-  id: number;
-  ts: number;
-  state_version: number;
-  event_type: string;
-  direction: string | null;
-  vehicle_id: string | null;
-  command_id: string | null;
-  mode_before: Mode;
-  mode_after: Mode;
-  payload: Record<string, unknown>;
-  hash: string;
-}
-
-const GENESIS = "GENESIS";
+export { VersionConflict };
+export type { AuditRow, HistoryFilter };
 
 const hashRow = (prev: string, fields: unknown[]) =>
-  createHash("sha256")
-    .update([prev, ...fields].map((f) => (f == null ? "" : String(f))).join("|"))
-    .digest("hex");
+  createHash("sha256").update(chainInput(prev, fields)).digest("hex");
 
 type Row = Record<string, any>;
 
@@ -56,7 +36,7 @@ type Row = Record<string, any>;
  * idempotency key, the state row (optimistic version check), the vehicle rows,
  * the controller command log and the audit rows in one transaction.
  */
-export class InterlockStore {
+export class InterlockStore implements StorePort {
   private statements = new Map<string, StatementSync>();
   private lastHash = new Map<string, string>();
 
@@ -128,20 +108,16 @@ export class InterlockStore {
 
   /* ---------------------------------------------------------- idempotency */
 
-  findTelemetry(eventId: string) {
+  findTelemetry(eventId: string): SeenTelemetry | undefined {
     return this.q(
       "SELECT event_id, junction_id, outcome, received_at FROM telemetry_events WHERE event_id = ?",
-    ).get(eventId) as
-      | { event_id: string; junction_id: string; outcome: string; received_at: number }
-      | undefined;
+    ).get(eventId) as SeenTelemetry | undefined;
   }
 
-  findOperatorCommand(commandId: string) {
+  findOperatorCommand(commandId: string): SeenCommand | undefined {
     return this.q(
       "SELECT command_id, junction_id, type, status, reason, received_at FROM operator_commands WHERE command_id = ?",
-    ).get(commandId) as
-      | { command_id: string; junction_id: string; type: string; status: string; reason: string | null; received_at: number }
-      | undefined;
+    ).get(commandId) as SeenCommand | undefined;
   }
 
   /* --------------------------------------------------------------- commit */
@@ -318,7 +294,7 @@ export class InterlockStore {
     return {
       event_types: this.q(
         "SELECT event_type, COUNT(*) AS count FROM audit_log WHERE junction_id = ? GROUP BY event_type ORDER BY event_type",
-      ).all(junctionId),
+      ).all(junctionId) as Array<{ event_type: string; count: number }>,
       total: Number((this.q("SELECT COUNT(*) AS n FROM audit_log WHERE junction_id = ?").get(junctionId) as Row).n),
     };
   }
@@ -359,26 +335,26 @@ export class InterlockStore {
     ).run(junctionId, p.mode, p.latency_ms, p.delay_ms, now);
   }
 
-  controllerCommands(junctionId: string, limit: number) {
+  controllerCommands(junctionId: string, limit: number): CommandLogRow[] {
     return (
       this.q(
         `SELECT command_id, stage, signals, reason, status, sent_at, resolved_at,
                 CASE WHEN resolved_at IS NULL THEN NULL ELSE resolved_at - sent_at END AS latency_ms
          FROM controller_commands WHERE junction_id = ? ORDER BY sent_at DESC, rowid DESC LIMIT ?`,
       ).all(junctionId, limit) as Row[]
-    ).map((r) => ({ ...r, signals: JSON.parse(r.signals) }));
+    ).map((r) => ({ ...r, signals: JSON.parse(r.signals) }) as CommandLogRow);
   }
 
   /* ---------------------------------------------------------------- stats */
 
-  stats(junctionId: string, since: number) {
+  stats(junctionId: string, since: number): JunctionStats {
     const byDirection = this.q(
       `SELECT direction, COUNT(*) AS passed, CAST(ROUND(AVG(wait_ms)) AS INTEGER) AS avg_wait_ms, MAX(wait_ms) AS max_wait_ms
        FROM vehicle_passages WHERE junction_id = ? AND cleared_at >= ? GROUP BY direction`,
     ).all(junctionId, since) as Row[];
     const byType = this.q(
       `SELECT vehicle_type, COUNT(*) AS passed, CAST(ROUND(AVG(wait_ms)) AS INTEGER) AS avg_wait_ms
-       FROM vehicle_passages WHERE junction_id = ? AND cleared_at >= ? GROUP BY vehicle_type ORDER BY passed DESC`,
+       FROM vehicle_passages WHERE junction_id = ? AND cleared_at >= ? GROUP BY vehicle_type ORDER BY passed DESC, vehicle_type`,
     ).all(junctionId, since);
     const controller = this.q(
       `SELECT status, COUNT(*) AS count,
@@ -387,21 +363,20 @@ export class InterlockStore {
     ).all(junctionId, since);
     const events = this.q(
       `SELECT event_type, COUNT(*) AS count FROM audit_log
-       WHERE junction_id = ? AND ts >= ? AND event_type IN
-         ('PHASE_CHANGE_STARTED','FAILSAFE_ENTERED','EMERGENCY_PREEMPTION_STARTED','MANUAL_OVERRIDE_ACCEPTED',
-          'COMMAND_REJECTED','TELEMETRY_STALE','LATE_ARRIVAL_IGNORED','CONTROLLER_TIMEOUT','SIGNAL_MISMATCH')
+       WHERE junction_id = ? AND ts >= ? AND event_type IN (${STATS_EVENT_TYPES.map(() => "?").join(",")})
        GROUP BY event_type`,
-    ).all(junctionId, since) as Row[];
+    ).all(junctionId, since, ...STATS_EVENT_TYPES) as Row[];
     const telemetry = this.q(
       `SELECT outcome, COUNT(*) AS count FROM telemetry_events WHERE junction_id = ? AND received_at >= ? GROUP BY outcome`,
     ).all(junctionId, since);
     return {
       by_direction: DIRECTIONS.map(
-        (d) => byDirection.find((r) => r.direction === d) ?? { direction: d, passed: 0, avg_wait_ms: null, max_wait_ms: null },
+        (d) => (byDirection.find((r) => r.direction === d) as JunctionStats["by_direction"][number] | undefined) ??
+          { direction: d, passed: 0, avg_wait_ms: null, max_wait_ms: null },
       ),
-      by_vehicle_type: byType,
-      controller_commands: controller,
-      telemetry_outcomes: telemetry,
+      by_vehicle_type: byType as JunctionStats["by_vehicle_type"],
+      controller_commands: controller as JunctionStats["controller_commands"],
+      telemetry_outcomes: telemetry as JunctionStats["telemetry_outcomes"],
       events: Object.fromEntries(events.map((r) => [r.event_type, Number(r.count)])),
     };
   }

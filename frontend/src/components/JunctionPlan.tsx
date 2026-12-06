@@ -1,4 +1,4 @@
-import type { ReactElement } from "react";
+import { useId, type ReactElement } from "react";
 import type { Direction, Junction, PresentVehicle, Signal, VehicleType } from "../api/types";
 import { PHASE_OF } from "../api/types";
 
@@ -129,6 +129,10 @@ function Vehicles({ dir, vehicles, ghosts }: { dir: Direction; vehicles: Present
 }
 
 export function JunctionPlan({ j, ghosts }: { j: Junction; ghosts: Array<{ direction: Direction; type: VehicleType }> }) {
+  // The console can show the plan in more than one view, so SVG ids must be unique per instance.
+  const uid = useId().replace(/[^A-Za-z0-9_-]/g, "");
+  const hatchId = `hatch-${uid}`;
+  const arrowId = `arrowhead-${uid}`;
   const present = new Set(j.config.approaches);
   const arrow = (dir: Direction) => {
     // straight-through movement for the approach, across the box
@@ -146,18 +150,18 @@ export function JunctionPlan({ j, ghosts }: { j: Junction; ghosts: Array<{ direc
   return (
     <svg viewBox="0 0 360 360" className="plan" role="img" aria-label={`Plan of ${j.name}`}>
       <defs>
-        <pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+        <pattern id={hatchId} width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
           <rect width="8" height="8" fill="#d2d3ce" />
           <line x1="4" y1="0" x2="4" y2="8" stroke="#a3a49e" strokeWidth="2" />
         </pattern>
-        <marker id="arrowhead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+        <marker id={arrowId} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
           <path d="M0,0 L10,5 L0,10 z" className="arrowhead" />
         </marker>
       </defs>
 
       <rect x={0} y={0} width={360} height={360} className="ground" />
       {(["NORTH", "SOUTH", "EAST", "WEST"] as const).map((d) => (
-        <rect key={d} x={GEOM[d].arm.x} y={GEOM[d].arm.y} width={GEOM[d].arm.w} height={GEOM[d].arm.h} className={present.has(d) ? "road" : "arm-absent"} />
+        <rect key={d} x={GEOM[d].arm.x} y={GEOM[d].arm.y} width={GEOM[d].arm.w} height={GEOM[d].arm.h} className={present.has(d) ? "road" : "arm-absent"} fill={present.has(d) ? undefined : `url(#${hatchId})`} />
       ))}
       <rect x={BOX.a} y={BOX.a} width={2 * R} height={2 * R} className={`box ${j.stage === "ALL_RED" ? "box-clear" : ""}`} />
 
@@ -185,12 +189,12 @@ export function JunctionPlan({ j, ghosts }: { j: Junction; ghosts: Array<{ direc
       )}
 
       {movers.map((d) => (
-        <path key={d} d={arrow(d)} className="move" markerEnd="url(#arrowhead)" />
+        <path key={d} d={arrow(d)} className="move" markerEnd={`url(#${arrowId})`} />
       ))}
       {next &&
         (["NORTH", "SOUTH", "EAST", "WEST"] as const)
           .filter((d) => present.has(d) && PHASE_OF[d] === next && !movers.includes(d))
-          .map((d) => <path key={`n-${d}`} d={arrow(d)} className="move move-next" markerEnd="url(#arrowhead)" />)}
+          .map((d) => <path key={`n-${d}`} d={arrow(d)} className="move move-next" markerEnd={`url(#${arrowId})`} />)}
 
       <text x={C} y={C + 4} textAnchor="middle" className="box-label">
         {j.stage === "ALL_RED" ? "ALL RED" : j.stage === "YELLOW" ? "CLEARING" : ""}

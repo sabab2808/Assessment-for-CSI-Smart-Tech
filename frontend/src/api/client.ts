@@ -9,6 +9,21 @@ import type {
 
 const BASE = (import.meta.env.VITE_API_URL ?? "").replace(/\/$/, "");
 
+/**
+ * True in a console built without an API to call (the Vercel demo): the interlock then runs in this
+ * page (src/demo/backend.ts) and every call below is answered in-process instead of over the network.
+ * Decided at build time, so a console built for a real API contains no demo code.
+ */
+export const DEMO = __DEMO__;
+
+type DemoBackend = import("../demo/backend").DemoBackend;
+let demoBackend: Promise<DemoBackend> | null = null;
+const demo = (): Promise<DemoBackend> =>
+  (demoBackend ??= __DEMO__ ? import("../demo/backend").then((m) => m.startDemo()) : Promise.reject(new Error("not a demo build")));
+
+/** Forget the demo's saved state and reload with a fresh junction. */
+export const resetDemo = () => void demo().then((d) => d.reset());
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -29,6 +44,7 @@ export interface ApiResult<T> {
 }
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<ApiResult<T>> {
+  if (__DEMO__) return callDemo<T>(method, path, body);
   let res: Response;
   try {
     res = await fetch(BASE + path, {
@@ -49,6 +65,20 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<Ap
   if (!res.ok)
     throw new ApiError(res.status, data?.error?.code ?? `HTTP_${res.status}`, data?.error?.message ?? res.statusText, data);
   return { status: res.status, data: data as T };
+}
+
+async function callDemo<T>(method: string, path: string, body?: unknown): Promise<ApiResult<T>> {
+  let d: DemoBackend;
+  try {
+    d = await demo();
+  } catch (e) {
+    console.error("Interlock demo failed to start:", e);
+    throw new ApiError(0, "NO_LINK", "In-browser interlock failed to start");
+  }
+  const { status, body: data } = (await d.request(method, path, body)) as { status: number; body: any };
+  if (status >= 400)
+    throw new ApiError(status, data?.error?.code ?? `HTTP_${status}`, data?.error?.message ?? `HTTP ${status}`, data);
+  return { status, data: data as T };
 }
 
 const qs = (params: Record<string, string | number | undefined | null>) => {
@@ -72,6 +102,9 @@ export interface TelemetryResponse {
 
 export const api = {
   streamUrl: (id: string) => `${BASE}/api/junctions/${encodeURIComponent(id)}/stream`,
+  /** Demo builds only: the in-page equivalent of the live stream. Resolves to the unsubscribe function. */
+  watch: async (id: string, push: (j: Junction) => void): Promise<() => void> =>
+    (await demo()).watch(id, (view) => push(view as Junction)),
   junctions: () => call<Junction[]>("GET", "/api/junctions"),
   junction: (id: string) => call<Junction>("GET", `/api/junctions/${encodeURIComponent(id)}`),
   createJunction: (body: unknown) => call<Junction>("POST", "/api/junctions", body),

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ApiError, api } from "../api/client";
+import { ApiError, DEMO, api } from "../api/client";
 import { DIRECTIONS, PHASE_OF, PLC_MODES, type Direction, type Junction, type PlcMode } from "../api/types";
 import type { Transport } from "../hooks/useLive";
 import { MODE_CODE, PHASE_LABEL, clock, duration } from "../lib/format";
@@ -17,7 +17,15 @@ export function TopBar(props: {
   serverNow: number;
 }) {
   const link =
-    props.online === false ? "NO LINK" : props.transport === "live" ? "LINK · SSE" : props.transport === "polling" ? "LINK · POLLING" : "CONNECTING";
+    props.online === false
+      ? "NO LINK"
+      : DEMO
+        ? "DEMO · IN BROWSER"
+        : props.transport === "live"
+          ? "LINK · SSE"
+          : props.transport === "polling"
+            ? "LINK · POLLING"
+            : "CONNECTING";
   return (
     <header className="topbar">
       <div className="brand">
@@ -46,10 +54,84 @@ export function TopBar(props: {
           <span>Operator</span>
           <input value={props.operator} onChange={(e) => props.setOperator(e.target.value.slice(0, 32))} spellCheck={false} />
         </label>
-        <span className={`linkstat ${props.online === false ? "linkstat-down" : props.transport === "live" ? "linkstat-up" : ""}`}>{link}</span>
+        <span
+          className={`linkstat ${props.online === false ? "linkstat-down" : DEMO ? "linkstat-demo" : props.transport === "live" ? "linkstat-up" : ""}`}
+          title={DEMO ? "Demo: the interlock runs in this browser tab with a simulated PLC. No server, no physical equipment." : undefined}
+        >
+          {link}
+        </span>
         <span className="mono clock">{clock(props.serverNow)}</span>
       </div>
     </header>
+  );
+}
+
+export interface ViewTab<T extends string> {
+  id: T;
+  label: string;
+  /** label on narrow screens */
+  short: string;
+  hint: string;
+  /** short marker that something needs attention in a view that is not on screen */
+  flag?: string | null;
+}
+
+/**
+ * Switches between the console's views (ISA-101 display hierarchy: the operating overview first,
+ * detail and diagnostics one click away). A WAI-ARIA tab list: arrow keys, Home and End move between views.
+ */
+export function ViewTabs<T extends string>(props: { views: ReadonlyArray<ViewTab<T>>; value: T; onChange: (v: T) => void }) {
+  const refs = useRef<Array<HTMLButtonElement | null>>([]);
+  const move = (to: number) => {
+    const n = props.views.length;
+    const i = (to + n) % n;
+    props.onChange(props.views[i].id);
+    refs.current[i]?.focus();
+  };
+  const at = props.views.findIndex((v) => v.id === props.value);
+  return (
+    <nav className="views" aria-label="Console views">
+      <div
+        role="tablist"
+        aria-label="Console views"
+        className="views-list"
+        onKeyDown={(e) => {
+          const keys: Record<string, number> = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: props.views.length - 1 };
+          if (e.key in keys) {
+            e.preventDefault();
+            move(keys[e.key]);
+          }
+        }}
+      >
+        {props.views.map((v, i) => (
+          <button
+            key={v.id}
+            ref={(el) => {
+              refs.current[i] = el;
+            }}
+            type="button"
+            role="tab"
+            id={`view-tab-${v.id}`}
+            aria-controls={`view-${v.id}`}
+            aria-selected={v.id === props.value}
+            tabIndex={v.id === props.value ? 0 : -1}
+            title={v.hint}
+            className={`view-tab ${v.id === props.value ? "view-tab-on" : ""}`}
+            onClick={() => props.onChange(v.id)}
+          >
+            <span className="view-label">{v.label}</span>
+            <span className="view-label-short" aria-hidden="true">
+              {v.short}
+            </span>
+            {v.flag && (
+              <span className="view-flag" aria-label={v.flag} title={v.flag}>
+                !
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+    </nav>
   );
 }
 
@@ -63,6 +145,13 @@ export interface Alarm {
 
 /** Highest-priority condition first. Normal operation is shown in neutral grey. */
 export function alarmFor(j: Junction | null, online: boolean | null, lastOkAt: number | null, retryAt: number | null, now: number): Alarm {
+  if (online === false && DEMO)
+    return {
+      key: "nolink",
+      level: "high",
+      title: "IN-BROWSER INTERLOCK NOT RUNNING",
+      text: "The demo interlock could not start in this tab (see the browser console). Reload the page, or reset the demo below. Commands are disabled.",
+    };
   if (online === false)
     return {
       key: "nolink",

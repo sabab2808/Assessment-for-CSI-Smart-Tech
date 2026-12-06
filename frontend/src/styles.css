@@ -208,6 +208,12 @@ select {
   border-color: var(--alarm-high);
   color: #fff;
 }
+/* in-browser demo: amber, so it is never mistaken for a link to real equipment */
+.linkstat-demo {
+  border-color: var(--alarm-med);
+  color: var(--alarm-med);
+  cursor: help;
+}
 .clock {
   font-size: 14px;
   color: #fff;
@@ -279,72 +285,145 @@ select {
   }
 }
 
+/* ------------------------------------------------------------------ views */
+
+/* Secondary navigation under the alarm banner: one view at a time instead of every panel at once. */
+.views {
+  display: flex;
+  align-items: flex-end;
+  padding: 0 14px;
+  background: var(--panel-head);
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.views-list {
+  display: flex;
+  gap: 2px;
+}
+.view-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  font: 600 12.5px var(--label);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.view-tab:hover {
+  background: rgba(0, 0, 0, 0.05);
+  color: var(--ink);
+}
+.view-tab-on {
+  background: var(--bg);
+  border-bottom-color: var(--ink);
+  color: var(--ink);
+}
+.view-tab:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.view-label-short {
+  display: none;
+}
+.view-flag {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--alarm-med);
+  color: #2b1d00;
+  font: 700 11px var(--mono);
+  letter-spacing: 0;
+}
+
 /* ------------------------------------------------------------------ layout */
 
-.layout {
-  display: grid;
-  grid-template-columns: minmax(420px, 1.2fr) minmax(330px, 1fr) minmax(330px, 1fr);
-  gap: 10px;
-  align-items: start;
+.workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
   margin: 0;
-  padding: 10px;
+  padding: 14px 16px 16px;
   border: 0;
   min-width: 0;
   min-inline-size: 0;
 }
-.layout:disabled {
+.workspace:disabled {
   filter: grayscale(0.4);
 }
-.layout-empty {
+.workspace-empty {
   display: grid;
   place-items: center;
   min-height: 60vh;
-  grid-template-columns: 1fr;
 }
 .placeholder {
   color: var(--ink-3);
 }
+.view {
+  display: grid;
+  gap: 14px;
+  align-items: start;
+  min-width: 0;
+}
+.view[hidden] {
+  display: none;
+}
 .col {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 14px;
   min-width: 0;
 }
-.col-wide {
-  grid-column: 1 / -1;
-  min-width: 0;
+/* plan on the left, what you act with on the right */
+.view-operate,
+.view-test {
+  grid-template-columns: minmax(420px, 1.15fr) minmax(360px, 1fr);
 }
-/* three columns: the plan column is the tallest, so the journal sits under the other two */
-@media (min-width: 1381px) {
-  .col-plan {
-    grid-row: 1 / span 2;
-  }
-  .col-wide {
-    grid-column: 2 / -1;
-    grid-row: 2;
+.view-controller {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.view-journal {
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 380px);
+}
+/* very wide screens: keep lines readable instead of stretching every panel */
+@media (min-width: 1700px) {
+  .workspace {
+    max-width: 1680px;
+    margin: 0 auto;
+    width: 100%;
   }
 }
-
-@media (max-width: 1380px) {
-  .layout {
-    grid-template-columns: minmax(400px, 1.15fr) minmax(330px, 1fr);
-  }
-  .col-plan {
-    grid-row: span 2;
-  }
-  .col-sys {
-    grid-column: 2;
+@media (max-width: 1100px) {
+  .view-journal,
+  .view-controller {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 900px) {
-  .layout {
+  .view-operate,
+  .view-test {
     grid-template-columns: minmax(0, 1fr);
   }
-  .col-plan {
-    grid-row: auto;
+  .workspace {
+    padding: 10px;
+    gap: 10px;
   }
-  .col-sys {
-    grid-column: auto;
+  .view,
+  .col {
+    gap: 10px;
+  }
+  .view-tab {
+    padding: 0 12px;
   }
   .topbar {
     flex-wrap: wrap;
@@ -366,6 +445,23 @@ select {
   }
   .alarm-actions {
     grid-column: 2;
+  }
+}
+
+/* phones: short view labels so all four fit without scrolling */
+@media (max-width: 600px) {
+  .views {
+    padding: 0 6px;
+  }
+  .view-tab {
+    padding: 0 10px;
+    letter-spacing: 0.05em;
+  }
+  .view-label {
+    display: none;
+  }
+  .view-label-short {
+    display: inline;
   }
 }
 
@@ -617,14 +713,14 @@ select.input {
 
 .strip {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   margin: 0;
   border: 1px solid var(--line);
   background: var(--line-soft);
   gap: 1px;
 }
 .strip .cell {
-  padding: 5px 8px 6px;
+  padding: 7px 12px 8px;
   background: var(--inset);
   min-width: 0;
 }
@@ -664,6 +760,12 @@ select.input {
   color: var(--alarm-med-ink);
 }
 
+@media (max-width: 1000px) {
+  .strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 /* -------------------------------------------------------------- plan view */
 
 .plan {
@@ -681,7 +783,6 @@ select.input {
   fill: #afb0ab;
 }
 .arm-absent {
-  fill: url(#hatch);
   stroke: #9a9b95;
 }
 .box {
@@ -1322,6 +1423,22 @@ select.input {
   padding: 6px 12px 12px;
   font-size: 11px;
   color: var(--ink-3);
+}
+.foot-demo {
+  color: var(--alarm-med-ink);
+}
+.foot-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--info);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.foot-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -5,8 +5,7 @@ import {
   type Input,
   type JunctionState,
 } from "../domain/engine.js";
-import { VersionConflict, type InterlockStore } from "../infra/store.js";
-import type { CommitMeta, ControllerPort } from "./ports.js";
+import { VersionConflict, type CommitMeta, type ControllerPort, type StorePort } from "./ports.js";
 
 export type SubmitResult =
   | { status: "processed"; decision: Decision; state: JunctionState }
@@ -18,7 +17,7 @@ export type SubmitResult =
  * time, so two events that arrive a millisecond apart can never interleave inside
  * the state machine.
  *
- * Order inside one turn: decide (pure) -> commit (one SQLite transaction) ->
+ * Order inside one turn: decide (pure) -> commit (one store transaction) ->
  * swap in-memory state -> dispatch controller commands -> notify subscribers.
  * Commands are persisted before they are sent, so a crash never leaves a command
  * on the wire that the database doesn't know about.
@@ -30,7 +29,7 @@ export class JunctionActor {
 
   constructor(
     public state: JunctionState,
-    private readonly store: InterlockStore,
+    private readonly store: StorePort,
     private readonly controller: ControllerPort,
     /** epoch ms that never jumps (see infra/clock.ts); injected so tests can drive time */
     private readonly clock: () => number,

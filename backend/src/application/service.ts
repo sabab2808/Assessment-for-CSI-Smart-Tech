@@ -6,7 +6,6 @@ import {
   type JunctionState,
   type Signals,
 } from "../domain/engine.js";
-import { InterlockStore } from "../infra/store.js";
 import { SimulatedPlc } from "../infra/simulated-plc.js";
 import { steadyClock } from "../infra/clock.js";
 import { JunctionActor, type SubmitResult } from "./actor.js";
@@ -14,6 +13,7 @@ import {
   DEFAULT_PROFILE,
   type CommitMeta,
   type ControllerProfile,
+  type StorePort,
 } from "./ports.js";
 
 export class NotFound extends Error {}
@@ -23,16 +23,17 @@ export const SEED_JUNCTION: ConfigInput = { id: "junction-a", name: "Junction A"
 
 /**
  * Application service: owns one actor per junction, the controller adapter and
- * the scheduler tick. The HTTP layer talks only to this class.
+ * the scheduler tick. The HTTP layer talks only to this class. It runs unchanged
+ * on the server (SQLite store) and in the browser demo (in-memory store).
  */
 export class InterlockService {
   private actors = new Map<string, JunctionActor>();
   private profiles = new Map<string, ControllerProfile>();
-  private ticker: NodeJS.Timeout | null = null;
+  private ticker: ReturnType<typeof setInterval> | null = null;
   readonly plc: SimulatedPlc;
 
   constructor(
-    readonly store: InterlockStore,
+    readonly store: StorePort,
     readonly clock: () => number = steadyClock(),
     private readonly onError: (e: unknown) => void = console.error,
   ) {
@@ -59,7 +60,8 @@ export class InterlockService {
     this.ticker = setInterval(() => {
       for (const a of this.actors.values()) void a.submit({ type: "TICK" }).catch(this.onError);
     }, intervalMs);
-    this.ticker.unref?.();
+    // Node: don't keep the process alive just for the ticker. Browsers return a number (no unref).
+    (this.ticker as { unref?: () => void }).unref?.();
   }
 
   close() {
