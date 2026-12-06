@@ -27,6 +27,16 @@ describe("junction safety reducer", () => {
         throw Error();
     }).not.toThrow();
   });
+  it("uses each junction's configured phase groups", () => {
+    const custom = createState({
+      ...cfg,
+      phaseGroups: { NS: ["NORTH", "EAST"], EW: ["SOUTH", "WEST"] },
+    });
+    expect(custom.desired.NORTH).toBe("GREEN");
+    expect(custom.desired.EAST).toBe("GREEN");
+    expect(custom.desired.SOUTH).toBe("RED");
+    expect(() => decide(custom, { type: "TICK" }, 1)).not.toThrow();
+  });
   it("requires ACK and yellow/all-red timing before green", () => {
     let s = createState(cfg);
     const a = decide(s, { type: "MANUAL", direction: "EAST", ttl: 300 }, 10);

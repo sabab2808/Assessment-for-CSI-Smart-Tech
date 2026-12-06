@@ -48,13 +48,27 @@ describe("Fastify API integration", () => {
       },
     });
     expect(invalid.statusCode).toBe(400);
+    const invalidGroups = await app.inject({
+      method: "POST",
+      url: "/api/junctions",
+      payload: {
+        id: "invalid-groups",
+        name: "Invalid groups",
+        phase_groups: { NS: ["NORTH"], EW: ["SOUTH"] },
+      },
+    });
+    expect(invalidGroups.statusCode).toBe(400);
   });
 
   it("creates a junction, processes commands, and persists filtered history", async () => {
     const created = await app.inject({
       method: "POST",
       url: "/api/junctions",
-      payload: { id: "integration-j", name: "Integration" },
+      payload: {
+        id: "integration-j",
+        name: "Integration",
+        phase_groups: { NS: ["NORTH", "EAST"], EW: ["SOUTH", "WEST"] },
+      },
     });
     expect(created.statusCode).toBe(201);
     const arrival = {

@@ -19,17 +19,15 @@ app.setErrorHandler((error, request, reply) => {
     error instanceof Error && error.message === "VERSION_CONFLICT"
       ? "VERSION_CONFLICT"
       : "INTERNAL_ERROR";
-  reply
-    .code(code === "VERSION_CONFLICT" ? 409 : 500)
-    .send({
-      error: {
-        code,
-        message:
-          code === "VERSION_CONFLICT"
-            ? "State changed concurrently; retry the request"
-            : "Internal server error",
-      },
-    });
+  reply.code(code === "VERSION_CONFLICT" ? 409 : 500).send({
+    error: {
+      code,
+      message:
+        code === "VERSION_CONFLICT"
+          ? "State changed concurrently; retry the request"
+          : "Internal server error",
+    },
+  });
 });
 initSeed();
 const actors = new Map<string, JunctionActor>();
@@ -60,6 +58,12 @@ app.post("/api/junctions", async (req: any, reply) => {
       max_green_ms: z.number().int().positive().default(60000),
       manual_override_ttl_ms: z.number().int().positive().default(30000),
       ack_timeout_ms: z.number().int().positive().default(5000),
+      phase_groups: z
+        .object({
+          NS: z.array(direction).min(1),
+          EW: z.array(direction).min(1),
+        })
+        .optional(),
       weights: z
         .object({
           queue: z.number().nonnegative(),
@@ -75,7 +79,17 @@ app.post("/api/junctions", async (req: any, reply) => {
     })
     .refine((x) => x.max_green_ms >= x.min_green_ms, {
       message: "max_green_ms must be at least min_green_ms",
-    });
+    })
+    .refine(
+      (x) =>
+        !x.phase_groups ||
+        (new Set([...x.phase_groups.NS, ...x.phase_groups.EW]).size === 4 &&
+          DIRECTIONS.every(
+            (d) =>
+              x.phase_groups!.NS.includes(d) !== x.phase_groups!.EW.includes(d),
+          )),
+      { message: "phase_groups must partition all four directions" },
+    );
   const p = schema.safeParse(req.body);
   if (!p.success)
     return reply.code(400).send(err("VALIDATION_ERROR", p.error.message));
@@ -83,7 +97,14 @@ app.post("/api/junctions", async (req: any, reply) => {
     return reply
       .code(409)
       .send(err("JUNCTION_EXISTS", "Junction id already exists"));
-  const s = createState(p.data as Config);
+  const { phase_groups, ...config } = p.data;
+  const s = createState({
+    ...config,
+    phaseGroups: phase_groups ?? {
+      NS: ["NORTH", "SOUTH"],
+      EW: ["EAST", "WEST"],
+    },
+  } as Config);
   const a = new JunctionActor(s, process.env.AUTO_ACK !== "false");
   actors.set(s.config.id, a);
   save(s);

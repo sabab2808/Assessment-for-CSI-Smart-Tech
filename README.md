@@ -40,7 +40,7 @@ Snapshots are stored in `junction_state`; junction configuration in `junctions`;
 
 **Implemented:** typed reducer and central safety guard; manual and automatic phase transitions; weighted scheduling/starvation and emergency FIFO arbitration; ACK timeout, fail-safe, and boot recovery; SQLite WAL snapshots with optimistic version checks, atomic telemetry dedup/state/audit writes, and append-only triggers; per-junction actors; vehicle sequence ordering and tombstones; idempotent operator commands; ACK/NACK/delayed ACK API; filtered audit history; SSE snapshots; operator console with signal/queue view, arrival/clearance, manual control, ACK/NACK, junction creation, history filters, and a concurrent stress flow.
 
-**Partial / missing:** custom phase groups, a real PLC adapter and independently reported actual signals, broader property and Fastify route testing, retry backoff polish, and server-side invariant assertions in the stress flow. The controller is simulated; this is not certified for physical equipment.
+**Partial / missing:** a real PLC transport and independently reported actual signal telemetry; controller commands are simulated through the ACK API. SSE streams state snapshots while audit entries are fetched from filtered history. This is not certified for physical equipment.
 
 ## 6. AI / Tool Usage
 
@@ -66,7 +66,7 @@ Open the console and click **Run concurrent stress test**. It submits truck and 
 
 - `GET /health`
 - `GET /api/junctions`, `GET /api/junctions/:id`
-- `POST /api/junctions` with `{id,name,yellow_ms?,all_red_ms?,min_green_ms?,max_green_ms?,manual_override_ttl_ms?}`
+- `POST /api/junctions` with `{id,name,phase_groups?,yellow_ms?,all_red_ms?,min_green_ms?,max_green_ms?,manual_override_ttl_ms?}`. `phase_groups` partitions all four directions into `NS` and `EW` conflict groups.
 - `POST /api/telemetry/events` with event ID, junction, direction, vehicle, type, event type, and sequence number
 - `POST /api/junctions/:id/commands` with `MANUAL_GREEN_REQUEST` or `RETURN_TO_AUTOMATIC`
 - `POST /api/controller/ack` with junction ID, command ID, and `ACK`, `NACK`, or `OFFLINE`

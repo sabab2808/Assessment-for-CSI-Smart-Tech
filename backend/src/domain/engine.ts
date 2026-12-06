@@ -12,6 +12,7 @@ export interface Config {
   min_green_ms: number;
   max_green_ms: number;
   manual_override_ttl_ms: number;
+  phaseGroups?: { NS: Direction[]; EW: Direction[] };
   ack_timeout_ms?: number;
   weights?: Partial<{
     queue: number;
@@ -87,8 +88,8 @@ export type Input =
     }
   | { type: "TICK" }
   | { type: "RECOVER" };
-export const phaseOf = (d: Direction): Phase =>
-  d === "NORTH" || d === "SOUTH" ? "NS" : "EW";
+export const phaseOf = (d: Direction, config?: Config): Phase =>
+  (config?.phaseGroups?.NS ?? ["NORTH", "SOUTH"]).includes(d) ? "NS" : "EW";
 const reds = (): Signals => ({
   NORTH: "RED",
   SOUTH: "RED",
@@ -96,11 +97,14 @@ const reds = (): Signals => ({
   WEST: "RED",
 });
 export function createState(config: Config): State {
+  const initialSignals = reds();
+  for (const d of config.phaseGroups?.NS ?? ["NORTH", "SOUTH"])
+    initialSignals[d] = "GREEN";
   return {
     config,
     mode: "AUTOMATIC",
-    desired: { NORTH: "GREEN", SOUTH: "GREEN", EAST: "RED", WEST: "RED" },
-    actual: { NORTH: "GREEN", SOUTH: "GREEN", EAST: "RED", WEST: "RED" },
+    desired: { ...initialSignals },
+    actual: { ...initialSignals },
     controller: "ONLINE",
     stage: "GREEN",
     active: "NS",
@@ -122,10 +126,12 @@ export function createState(config: Config): State {
   };
 }
 function invariant(s: State) {
-  if (
-    (s.desired.NORTH === "GREEN" && s.desired.EAST === "GREEN") ||
-    (s.desired.SOUTH === "GREEN" && s.desired.WEST === "GREEN")
-  )
+  const ns = s.config.phaseGroups?.NS ?? ["NORTH", "SOUTH"];
+  const ew = s.config.phaseGroups?.EW ?? ["EAST", "WEST"];
+  const conflictingGreen = (signals: Signals) =>
+    ns.some((d) => signals[d] === "GREEN") &&
+    ew.some((d) => signals[d] === "GREEN");
+  if (conflictingGreen(s.desired) || conflictingGreen(s.actual))
     throw new Error("CONFLICTING_GREENS");
   if (
     s.stage === "ALL_RED" &&
@@ -142,14 +148,14 @@ const DEFAULT_WEIGHTS = {
   starvation_threshold_ms: 60000,
   max_emergency_hold_ms: 120000,
 };
-const greens = (p: Phase): Signals => {
+const greens = (p: Phase, config: Config): Signals => {
   const x = reds();
-  for (const d of DIRECTIONS) if (phaseOf(d) === p) x[d] = "GREEN";
+  for (const d of DIRECTIONS) if (phaseOf(d, config) === p) x[d] = "GREEN";
   return x;
 };
 function phaseScore(s: State, p: Phase, now: number) {
   const w = { ...DEFAULT_WEIGHTS, ...s.config.weights };
-  const dirs = DIRECTIONS.filter((d) => phaseOf(d) === p);
+  const dirs = DIRECTIONS.filter((d) => phaseOf(d, s.config) === p);
   const vehicles = Object.values(s.vehicles).filter((v) =>
     dirs.includes(v.direction),
   );
@@ -185,7 +191,8 @@ function transition(
   s.stage = "YELLOW";
   s.deadline = null;
   const y = reds();
-  for (const d of DIRECTIONS) if (phaseOf(d) === s.active) y[d] = "YELLOW";
+  for (const d of DIRECTIONS)
+    if (phaseOf(d, s.config) === s.active) y[d] = "YELLOW";
   send(y);
 }
 export function decide(
@@ -263,12 +270,12 @@ export function decide(
       const next = s.emergencyQueue.shift();
       if (next) {
         s.activeEmergency = { ...next, expires: null };
-        transition(s, phaseOf(next.direction), now, send);
+        transition(s, phaseOf(next.direction, s.config), now, send);
       } else {
         s.mode = s.manual && s.manual.expires > now ? "MANUAL" : "AUTOMATIC";
         if (s.mode === "AUTOMATIC") s.manual = null;
-        else if (s.manual && phaseOf(s.manual.direction) !== s.active)
-          transition(s, phaseOf(s.manual.direction), now, send);
+        else if (s.manual && phaseOf(s.manual.direction, s.config) !== s.active)
+          transition(s, phaseOf(s.manual.direction, s.config), now, send);
         log("EMERGENCY_ENDED");
       }
     }
@@ -281,7 +288,7 @@ export function decide(
       operatorId: input.operatorId,
     };
     s.mode = "MANUAL";
-    const p = phaseOf(input.direction);
+    const p = phaseOf(input.direction, s.config);
     if (s.stage === "YELLOW" || s.stage === "ALL_RED") {
       if (s.pending && s.pending !== p)
         log("SUPERSEDED", {
@@ -303,7 +310,11 @@ export function decide(
       s.mode = "AUTOMATIC";
       if (s.stage === "GREEN") {
         const other = s.active === "NS" ? "EW" : "NS";
-        if (DIRECTIONS.some((d) => phaseOf(d) === other && s.queues[d] > 0))
+        if (
+          DIRECTIONS.some(
+            (d) => phaseOf(d, s.config) === other && s.queues[d] > 0,
+          )
+        )
           transition(s, other, now, send);
       }
       log("RETURN_TO_AUTOMATIC");
@@ -337,7 +348,7 @@ export function decide(
           const emergency = s.emergencyQueue.shift();
           if (emergency) {
             s.activeEmergency = { ...emergency, expires: null };
-            s.pending = phaseOf(emergency.direction);
+            s.pending = phaseOf(emergency.direction, s.config);
             s.mode = "EMERGENCY";
           } else {
             s.mode =
@@ -345,9 +356,9 @@ export function decide(
             if (
               s.mode === "MANUAL" &&
               s.manual &&
-              phaseOf(s.manual.direction) !== s.active
+              phaseOf(s.manual.direction, s.config) !== s.active
             )
-              s.pending = phaseOf(s.manual.direction);
+              s.pending = phaseOf(s.manual.direction, s.config);
           }
           log("RECOVERY_CONFIRMED", input);
         } else log("ALL_RED_ACK", input);
@@ -383,8 +394,8 @@ export function decide(
       else {
         s.activeEmergency = { ...e, expires: null };
         s.mode = "EMERGENCY";
-        transition(s, phaseOf(e.direction), now, send);
-        if (s.stage === "GREEN" && phaseOf(e.direction) === s.active)
+        transition(s, phaseOf(e.direction, s.config), now, send);
+        if (s.stage === "GREEN" && phaseOf(e.direction, s.config) === s.active)
           s.activeEmergency.expires =
             now +
             ((s.config.weights ?? DEFAULT_WEIGHTS).max_emergency_hold_ms ??
@@ -446,7 +457,11 @@ export function decide(
       log("MANUAL_EXPIRED");
       if (s.stage === "GREEN") {
         const other = s.active === "NS" ? "EW" : "NS";
-        if (DIRECTIONS.some((d) => phaseOf(d) === other && s.queues[d] > 0))
+        if (
+          DIRECTIONS.some(
+            (d) => phaseOf(d, s.config) === other && s.queues[d] > 0,
+          )
+        )
           transition(s, other, now, send);
       }
     }
@@ -461,12 +476,12 @@ export function decide(
       const next = s.emergencyQueue.shift();
       if (next) {
         s.activeEmergency = { ...next, expires: null };
-        transition(s, phaseOf(next.direction), now, send);
+        transition(s, phaseOf(next.direction, s.config), now, send);
       } else {
         s.mode = s.manual && s.manual.expires > now ? "MANUAL" : "AUTOMATIC";
         if (s.mode === "AUTOMATIC") s.manual = null;
-        else if (s.manual && phaseOf(s.manual.direction) !== s.active)
-          transition(s, phaseOf(s.manual.direction), now, send);
+        else if (s.manual && phaseOf(s.manual.direction, s.config) !== s.active)
+          transition(s, phaseOf(s.manual.direction, s.config), now, send);
       }
     }
     if (
@@ -485,15 +500,15 @@ export function decide(
         s.pending = null;
         s.deadline = null;
         s.greenSince = now;
-        send(greens(s.active));
+        send(greens(s.active, s.config));
       } else if (s.stage === "GREEN" && s.mode === "AUTOMATIC") {
         const other = s.active === "NS" ? "EW" : "NS";
         const w = { ...DEFAULT_WEIGHTS, ...s.config.weights };
         const currentCount = DIRECTIONS.filter(
-          (d) => phaseOf(d) === s.active,
+          (d) => phaseOf(d, s.config) === s.active,
         ).reduce((n, d) => n + s.queues[d], 0);
         const otherVehicles = Object.values(s.vehicles).filter(
-          (v) => phaseOf(v.direction) === other,
+          (v) => phaseOf(v.direction, s.config) === other,
         );
         const otherCount = otherVehicles.length;
         const maxed = now - s.greenSince >= s.config.max_green_ms;

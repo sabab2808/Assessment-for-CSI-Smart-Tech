@@ -7,7 +7,7 @@ Base URL: `http://localhost:3000`. JSON is used for request and response bodies.
 | GET    | `/health`                                                                              | Process health                                                      |
 | GET    | `/api/junctions`                                                                       | State snapshots                                                     |
 | GET    | `/api/junctions/{id}`                                                                  | One snapshot                                                        |
-| POST   | `/api/junctions`                                                                       | Create a junction from an ID/name and optional timing configuration |
+| POST   | `/api/junctions`                                                                       | Create junction with optional timing, scoring, and phase groups     |
 | POST   | `/api/telemetry/events`                                                                | Ingest an arrival or clearance event                                |
 | POST   | `/api/junctions/{id}/commands`                                                         | Request manual green or return to automatic                         |
 | POST   | `/api/controller/ack`                                                                  | Report ACK, NACK, or OFFLINE for a pending command                  |

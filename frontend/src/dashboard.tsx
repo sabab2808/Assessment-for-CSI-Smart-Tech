@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -73,6 +73,7 @@ export function Dashboard() {
     [busy, setBusy] = useState(false),
     [live, setLive] = useState(false),
     [notice, setNotice] = useState("");
+  const retryDelay = useRef(3000);
   const load = useCallback(async () => {
     try {
       const list = await api<Snapshot[]>("/api/junctions");
@@ -86,15 +87,25 @@ export function Dashboard() {
       );
       setLive(true);
       setError("");
+      retryDelay.current = 3000;
     } catch (e) {
       setLive(false);
       setError(`Backend unavailable · ${String(e)}`);
+      retryDelay.current = Math.min(retryDelay.current * 2, 30000);
     }
   }, []);
   useEffect(() => {
-    void load();
-    const t = setInterval(() => void load(), 3000);
-    return () => clearInterval(t);
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      await load();
+      if (active) timer = setTimeout(poll, retryDelay.current);
+    };
+    void poll();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [load]);
   useEffect(() => {
     if (!s) return;
@@ -234,8 +245,26 @@ export function Dashboard() {
       ],
     ] as const;
     const out = await Promise.allSettled(req.map(([, f]) => f()));
+    const snapshot = await api<Snapshot>(`/api/junctions/${s.config.id}`);
+    const hasConflictingGreen = (signals: Record<Dir, string>) =>
+      (signals.NORTH === "GREEN" || signals.SOUTH === "GREEN") &&
+      (signals.EAST === "GREEN" || signals.WEST === "GREEN");
+    const queueMatchesVehicles = dirs.every(
+      (d) =>
+        snapshot.queues[d] ===
+        Object.values(snapshot.vehicles).filter((v) => v.direction === d)
+          .length,
+    );
+    const safetyChecks =
+      !hasConflictingGreen(snapshot.desired) &&
+      !hasConflictingGreen(snapshot.actual) &&
+      queueMatchesVehicles &&
+      Object.values(snapshot.queues).every((count) => count >= 0) &&
+      (snapshot.stage !== "ALL_RED" ||
+        Object.values(snapshot.desired).every((signal) => signal === "RED"));
+    setS(snapshot);
     setNotice(
-      `Stress run: ${out.filter((x) => x.status === "fulfilled").length}/5 returned successfully; see audit for dedup/stale outcomes`,
+      `Stress run: ${out.filter((x) => x.status === "fulfilled").length}/5 requests completed · ${safetyChecks ? "SAFETY CHECKS PASSED" : "SAFETY CHECK FAILED"} · queue counts ${queueMatchesVehicles ? "match" : "do not match"} vehicle state`,
     );
     setBusy(false);
     await load();
