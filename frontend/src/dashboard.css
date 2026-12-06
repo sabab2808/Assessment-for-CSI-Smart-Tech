@@ -1,0 +1,57 @@
+.create-panel {
+  margin-top: 16px;
+}
+.create-form {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr auto;
+  gap: 9px;
+  margin-top: 15px;
+}
+.create-form input {
+  min-width: 0;
+  background: #111715;
+  border: 1px solid #354138;
+  border-radius: 5px;
+  color: #e1e9e2;
+  padding: 9px 10px;
+  font: 11px "DM Sans";
+}
+.filters {
+  display: flex;
+  gap: 8px;
+}
+.filters select,
+.actions select {
+  background: #111715;
+  border: 1px solid #354138;
+  border-radius: 5px;
+  color: #cdd6cf;
+  padding: 8px 10px;
+  font: 10px "DM Sans";
+  min-width: 0;
+}
+.actions select {
+  grid-column: span 2;
+}
+.actions button.stress {
+  grid-column: span 2;
+}
+.error {
+  position: relative;
+}
+.error .textbutton {
+  margin-left: auto;
+}
+@media (max-width: 650px) {
+  .create-form {
+    grid-template-columns: 1fr;
+  }
+  .filters {
+    max-width: 55%;
+    flex-direction: column;
+  }
+  .actions select,
+  .actions button.stress {
+    grid-column: auto;
+  }
+}
