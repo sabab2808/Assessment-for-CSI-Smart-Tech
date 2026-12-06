@@ -1,57 +1,298 @@
+<div align="center">
+
 # Factory Floor Traffic & Bay Interlock System
 
-Prototype interlock for the internal traffic junctions of a manufacturing plant (CSI Smart Tech backend assessment, V3). Forklifts, trucks, employee vehicles and emergency vehicles report arrivals and clearances; the server decides which phase gets green, drives a simulated PLC through the mandatory clearance sequence, and fails safe to all-red whenever it cannot confirm what the lamps are showing. Every decision is persisted to SQLite and written to a tamper-evident audit log.
+**A safety-first interlock for the internal traffic junctions of a manufacturing plant**
 
-```
+<sub>CSI Smart Tech · backend assessment V3</sub>
+
+<br>
+
+[![Node.js ≥ 22.13](https://img.shields.io/badge/Node.js-%E2%89%A5%2022.13-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
+[![TypeScript 5](https://img.shields.io/badge/TypeScript-5-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org)
+[![Fastify 5](https://img.shields.io/badge/Fastify-5-000000?style=flat-square&logo=fastify&logoColor=white)](https://fastify.dev)
+[![SQLite via node:sqlite](https://img.shields.io/badge/SQLite-node%3Asqlite-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html)
+[![React 19](https://img.shields.io/badge/React-19-20232A?style=flat-square&logo=react&logoColor=61DAFB)](https://react.dev)
+[![Vite 6](https://img.shields.io/badge/Vite-6-646CFF?style=flat-square&logo=vite&logoColor=white)](https://vite.dev)
+[![Tested with Vitest](https://img.shields.io/badge/tested%20with-Vitest-6E9F18?style=flat-square&logo=vitest&logoColor=white)](https://vitest.dev)
+
+**[Quick start](#quick-start)** &nbsp;·&nbsp;
+**[Architecture](#1-architecture--concurrency-strategy)** &nbsp;·&nbsp;
+**[Scheduling](#2-scheduling--state-machine)** &nbsp;·&nbsp;
+**[Recovery](#3-crash-recovery-protocol)** &nbsp;·&nbsp;
+**[Status](#5-implementation-status--next-steps)** &nbsp;·&nbsp;
+**[API](docs/api.md)** &nbsp;·&nbsp;
+**[Deploying](#deploying)**
+
+<br>
+
+<img src="docs/images/console-overview.png" alt="Operator console showing Junction A in automatic control: plan view with confirmed lamps and queued vehicles, traffic simulation and manual override panels, the simulated PLC's command log and live scheduler scores" width="100%">
+
+<sub>The operator console during automatic control. A lit lamp is what the controller confirmed; a caret is what the server commanded.</sub>
+
+</div>
+
+<br>
+
+Forklifts, trucks, employee vehicles and emergency vehicles report arrivals and clearances at the plant's internal junctions. The server:
+- decides which phase gets green;
+- drives a simulated PLC through the mandatory clearance sequence;
+- fails safe to all-red whenever it cannot confirm what the lamps are showing.
+
+Every decision is persisted to SQLite and written to a tamper-evident audit log.
+
+> [!CAUTION]
+> This is a prototype. It is **not certified for physical equipment**. Run it against the built-in PLC simulator only.
+
+## At a glance
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+**🛡️ Fails safe**
+
+When it can't confirm what the lamps show, the junction commands all-red and waits until the controller confirms it. That covers a NACK, an OFFLINE controller, an ACK timeout, a signal mismatch and a restart.
+
+</td>
+<td width="33%" valign="top">
+
+**🧩 Pure domain core**
+
+`decide(state, input, now)` does no I/O and runs no timers. Every proposed state passes the `assertSafe` invariant guard. A 3000-step randomized fuzz test exercises it.
+
+</td>
+<td width="33%" valign="top">
+
+**🔒 Serialized per junction**
+
+Each junction has one actor mailbox, and each input is one SQLite transaction. Optimistic versioning protects the state; the database enforces idempotency keys.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**🧾 Tamper-evident audit**
+
+The `audit_log` is append-only and SHA-256 hash-chained. `GET /history/verify` recomputes the chain and finds any row edited outside the app.
+
+</td>
+<td valign="top">
+
+**♻️ Crash-safe restarts**
+
+Every command is stored before it is sent. After a restart, every junction commands all-red and gives no green until its controller confirms it.
+
+</td>
+<td valign="top">
+
+**🖥️ Operator console**
+
+An ISA-101-style HMI:
+- live plan view, desired vs actual;
+- override and PLC panels;
+- one-click concurrency stress test;
+- filterable journal.
+
+</td>
+</tr>
+</table>
+
+## Contents
+
+| Get started | Assessment write-up | Reference |
+| --- | --- | --- |
+| [Quick start](#quick-start) | [1. Architecture & Concurrency Strategy](#1-architecture--concurrency-strategy) | [Testing](#testing) |
+| [Five-minute walkthrough](#a-five-minute-walkthrough) | [2. Scheduling & State Machine](#2-scheduling--state-machine) | [API at a glance](#api-at-a-glance) |
+| [Console tour](#console-tour) | [3. Crash Recovery Protocol](#3-crash-recovery-protocol) | [Scripts & configuration](#scripts--configuration) |
+| [Project layout](#project-layout) | [4. Assumptions / Questions / Requirement Issues](#4-assumptions--questions--requirement-issues) | [Deploying](#deploying) |
+| | [5. Implementation Status & Next Steps](#5-implementation-status--next-steps) | |
+| | [6. AI / Tool Usage](#6-ai--tool-usage) | |
+
+## Quick start
+
+```bash
 npm install
 npm run dev          # API on :3000, operator console on :5173
 ```
 
-Requires **Node.js 22.13 or newer** (the built-in `node:sqlite` module; no native build step). Open <http://localhost:5173>.
+Open **<http://localhost:5173>**. It requires **Node.js 22.13 or newer**, for the built-in `node:sqlite` module.
 
-| Path | What it is |
-| --- | --- |
-| `backend/src/domain/` | Framework-free state machine: `model.ts` (types, defaults), `engine.ts` (the `decide` reducer), `scoring.ts`, `safety.ts` (invariant guard) |
-| `backend/src/application/` | `JunctionActor` (per-junction serial queue), `InterlockService` (boot, ticker, routing), ports |
-| `backend/src/infra/` | SQLite schema and migrations, `InterlockStore` (transactional commit, audit hash chain, queries), simulated PLC, steady clock |
-| `backend/src/http/` | Fastify routes, zod request schemas, JSON view of a junction |
-| `backend/src/index.ts`, `config.ts` | Process entry point; environment settings, validated at startup |
-| `backend/test/` | 65 tests: engine (incl. a 3000-step randomized invariant fuzz), actor/persistence, HTTP end-to-end, clock, config |
-| `frontend/src/` | React operator console (plan view, controls, stress test, journal) |
-| `docs/` | [`api.md`](docs/api.md) and a Postman collection |
-| `vercel.json`, `Dockerfile` | Deployment: the console on Vercel, the API as a container (see [Deploying](#deploying)) |
+> [!TIP]
+> There is no database server to install and no native build step. The first start creates `backend/data/interlock.db` with one junction, `junction-a`.
+
+### A five-minute walkthrough
+
+1. **Normal cycle.** Add a truck on EAST while N/S is green. After min green, the plan shows N/S go yellow → all-red → E/W green. Each lamp lights only when the simulated PLC confirms it.
+2. **Emergency.** Pick *Emergency* on NORTH. The banner turns amber, the override panel locks, and N/S gets green through the full clearance sequence. Clear the vehicle and the junction returns to automatic.
+3. **Fault.** In *Signal controller*, choose NACK, then add a vehicle on the red phase. The junction goes to FAIL-SAFE:
+   - the desired state is all-red;
+   - the lamps still show what the controller refused;
+   - the banner counts down to the next retry.
+
+   Switch back to AUTO ACK and watch it recover.
+4. **Race.** Press **Run concurrent stress test**. Five requests go out in the same tick. Then seven checks read the result back, among them:
+   - no conflicting greens;
+   - the duplicate applied once;
+   - the stale clear ignored;
+   - emergency priority;
+   - an intact hash chain.
+5. **Audit.** Filter the event journal by type, approach or mode. Click a row for the full record, or press *verify hash chain*.
+6. **Restart.** Stop the backend: the console shows NO LINK and disables controls. Start it again; the journal shows `PROCESS_RESTART` → all-red → resume.
+
+## Console tour
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/images/emergency-preemption.png" alt="Emergency preemption on Junction A: amber banner, emergency vehicle on NORTH, N/S green, manual override buttons locked, scheduler paused">
+</td>
+<td width="50%" valign="top">
+<img src="docs/images/journal-and-stats.png" alt="Signals table, last-60-minutes statistics and the append-only event journal with filters and the verify hash chain link">
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**Emergency preemption.** An emergency vehicle arrives on NORTH:
+- the banner turns amber;
+- the junction tab shows `EMRG`;
+- manual override locks;
+- N/S gets green only through yellow and all-red.
+
+The scheduler pauses until the vehicle clears or its 2-minute hold runs out.
+
+</td>
+<td valign="top">
+
+**Signals, statistics and journal.** Every approach shows its commanded and confirmed state side by side. Statistics are SQL aggregates over the last 60 minutes. Every decision lands in the append-only journal, which you can filter, page and verify.
+
+</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td valign="top">
+
+**What the console shows**
+
+- **Plan view.** A lit lamp is confirmed by the controller (actual), a caret is commanded (desired), and a dashed frame is not yet confirmed.
+- **Alarm banner.** It shows the highest-priority condition first, and flags each alarm until it is acknowledged:
+  - `NO LINK`;
+  - `FAIL-SAFE`, with its reason and the retry countdown;
+  - `EMERGENCY PREEMPTION`;
+  - `MANUAL OVERRIDE`;
+  - `NORMAL`.
+- **Panels.**
+  - traffic simulation;
+  - manual override with a hold time;
+  - the simulated PLC with six behaviours and a command log with round-trip times;
+  - scheduler scores broken down by term.
+- **Concurrent stress test.** Five requests fire in one tick, then seven checks read the result back.
+- **Offline handling.** When the link drops:
+  - controls are disabled;
+  - timers freeze at the last snapshot;
+  - a silent stream is detected and replaced;
+  - the console reconnects about 1 s after the server is back.
+- **Responsive.** Works from 375 px phones up to wide control-room screens.
+
+</td>
+<td width="260" valign="top">
+<img src="docs/images/mobile.png" alt="The console on a 390 px wide phone: header, status banner, mode tiles and plan view stacked in one column" width="240">
+</td>
+</tr>
+</table>
+
+## Project layout
+
+```text
+.
+├── backend/
+│   ├── src/
+│   │   ├── domain/            framework-free state machine
+│   │   │   ├── model.ts         types, defaults
+│   │   │   ├── engine.ts        the decide() reducer
+│   │   │   ├── scoring.ts       phase scores
+│   │   │   └── safety.ts        invariant guard (assertSafe)
+│   │   ├── application/       JunctionActor (per-junction serial queue),
+│   │   │                      InterlockService (boot, ticker, routing), ports
+│   │   ├── infra/             SQLite schema and migrations, InterlockStore (transactional commit,
+│   │   │                      audit hash chain, queries), simulated PLC, steady clock
+│   │   ├── http/              Fastify routes, zod request schemas, JSON view of a junction
+│   │   ├── config.ts          environment settings, validated at startup
+│   │   └── index.ts           process entry point
+│   └── test/                  65 tests (see Testing)
+├── frontend/src/              React operator console: plan view, controls, stress test, journal
+├── docs/                      api.md, Postman collection, screenshots
+├── Dockerfile                 the API as a container (see Deploying)
+└── vercel.json                the console on Vercel (see Deploying)
+```
 
 ---
 
 ## 1. Architecture & Concurrency Strategy
 
-```text
- Operator console (React)          sensors / test tools          simulated PLC
-        │  REST + SSE                     │ REST                       ▲ │ ACK / NACK / OFFLINE
-        ▼                                 ▼                            │ ▼
- ┌──────────────────────────── HTTP layer (Fastify + zod) ─────────────────────────────┐
- │ validates payloads, maps intents to domain inputs, never accepts raw signal states │
- └──────────────────────────────────────────┬──────────────────────────────────────────┘
-                                            ▼
-                 InterlockService ──► JunctionActor (one per junction, serial mailbox)
-                                            │ 1. decide(state, input, now)   pure, in domain/
-                                            │ 2. assertSafe(prev, next)      invariant guard
-                                            │ 3. store.commit(...)           one SQLite transaction
-                                            │ 4. swap in-memory state
-                                            │ 5. dispatch controller command (only after commit)
-                                            │ 6. notify SSE subscribers
-                                            ▼
-                       SQLite (WAL, synchronous=FULL) ── audit_log is append-only + hash-chained
+```mermaid
+flowchart TB
+    console["<b>Operator console</b><br/>React"]
+    sensors["<b>Sensors / test tools</b>"]
+    http["<b>HTTP layer</b> · Fastify + zod<br/>validates payloads, maps intents to domain inputs,<br/>never accepts raw signal states"]
+    service["<b>InterlockService</b><br/>boot · 200 ms ticker · routing"]
+    actor["<b>JunctionActor</b><br/>one per junction · serial mailbox"]
+    domain["<b>domain/</b> · pure, no I/O<br/>decide() · assertSafe()"]
+    db[("<b>SQLite</b><br/>WAL · synchronous = FULL<br/>append-only, hash-chained audit_log")]
+    plc["<b>Simulated PLC</b>"]
+
+    console <-->|"REST + SSE"| http
+    sensors -->|"REST telemetry"| http
+    http --> service --> actor
+    actor <-->|"each input"| domain
+    actor -->|"one transaction per input"| db
+    actor <-->|"commands after commit · ACK / NACK / OFFLINE"| plc
+```
+
+Every input for a junction runs through the same pipeline, one at a time:
+
+```mermaid
+sequenceDiagram
+    participant In as Input
+    participant A as JunctionActor
+    participant D as Domain
+    participant DB as SQLite
+    participant PLC as Controller
+    participant UI as SSE subscribers
+    In->>A: telemetry, operator command, controller response or tick
+    A->>D: 1. decide(state, input, now)
+    D-->>A: next state, audit entries, commands, passages
+    A->>D: 2. assertSafe(prev, next)
+    alt invariant violated
+        A->>DB: SAFETY_INTERLOCK_BLOCKED audit row only
+        A-->>In: 409, state unchanged
+    else safe
+        A->>DB: 3. commit, one BEGIN IMMEDIATE transaction
+        Note over A: 4. swap in-memory state
+        A->>PLC: 5. dispatch controller command (only after commit)
+        A-->>UI: 6. notify SSE subscribers
+    end
 ```
 
 **Domain separation.** `backend/src/domain` imports nothing from Fastify, SQLite or the clock. `decide(prev, input, now)` returns a `Decision`: the next state plus audit entries, controller commands to send, and vehicle passages to record, all as data. The engine has no timers. Time advances through `TICK` inputs that the service sends every 200 ms (`TICK_MS`), so no request handler ever sleeps, and tests drive the engine with a fake clock.
 
 **Time source.** Every engine timer is the difference between two clock readings: yellow, all-red, min/max green, ACK timeout, override TTL and emergency hold. The service reads time from `infra/clock.ts`, which samples wall-clock time once at boot and then advances it with the monotonic counter. An NTP step or a manual clock change therefore cannot freeze an ACK timeout (clock set back) or cut a yellow short (clock set forward). Readings stay close to wall time, so they can be stored and shown (see item 10 in section 5).
 
-**Race-condition prevention.**
+### Race-condition prevention
 
 1. **Per-junction actor.** Every input for a junction (telemetry, operator command, controller response, tick) goes through that junction's promise-chain mailbox and is processed to completion before the next one starts. Junctions do not block each other. Fifty events fired in the same millisecond are applied one at a time, in arrival order (`actor.test.ts` and the HTTP burst test check this).
-2. **Atomic commit.** For each input, one `BEGIN IMMEDIATE` transaction writes the idempotency row, the new state snapshot, the vehicle rows, the controller command, passages and audit rows. Either all of them land or none do.
+2. **Atomic commit.** For each input, one `BEGIN IMMEDIATE` transaction writes:
+   - the idempotency row;
+   - the new state snapshot;
+   - the vehicle rows;
+   - the controller command;
+   - passages and audit rows.
+
+   Either all of them land or none do.
 3. **Optimistic version check.** `UPDATE junction_state … WHERE version = ?` refuses a stale writer, for example a second process on the same file. The actor then reloads from disk instead of overwriting newer state (`VersionConflict`).
 4. **Idempotency in the database.** `telemetry_events.event_id` and `operator_commands.command_id` are primary keys written inside the same transaction. A redelivered event returns the original outcome (`status: "duplicate"`) and changes nothing, even after a restart.
 5. **Persist before dispatch.** A controller command is stored as `SENT` before it goes to the PLC, so a crash can never leave a command on the wire that the database doesn't know about.
@@ -63,7 +304,9 @@ Requires **Node.js 22.13 or newer** (the built-in `node:sqlite` module; no nativ
 
    A violation is never persisted. It writes a `SAFETY_INTERLOCK_BLOCKED` audit row and returns 409. The guard is a second line of defence behind the engine. The fuzz test runs 3000 random inputs through it without a violation.
 
-**Desired vs actual.** The state keeps `desired` (what was commanded) and `actual` (what the controller confirmed) separately. Stage deadlines start only when the controller ACKs, so the yellow interval runs from the time yellow is confirmed lit. The junction enters `DEGRADED` (fail-safe, all-red commanded) when:
+### Desired vs actual
+
+The state keeps `desired` (what was commanded) and `actual` (what the controller confirmed) separately. Stage deadlines start only when the controller ACKs, so the yellow interval runs from the time yellow is confirmed lit. The junction enters `DEGRADED` (fail-safe, all-red commanded) when:
 - the controller sends NACK or OFFLINE;
 - no ACK arrives within `ack_timeout_ms`;
 - the reported `actual_signals` differ from the command (`SIGNAL_MISMATCH`).
@@ -72,7 +315,7 @@ Requires **Node.js 22.13 or newer** (the built-in `node:sqlite` module; no nativ
 
 ### Scoring
 
-```
+```text
 score(phase) = 10 · N                       N  = vehicles waiting on the phase's approaches
              +  1 · Σ priority              EMERGENCY 100 · TRUCK 30 · FORKLIFT 20 · EMPLOYEE_VEHICLE 10
              + 0.5 · t_oldest (seconds)     longest current wait on the phase
@@ -81,7 +324,13 @@ score(phase) = 10 · N                       N  = vehicles waiting on the phase'
 
 All weights are per junction (`weights` in `POST /api/junctions`). Waits are measured from the server's receive time, because device clocks on a factory floor can't be trusted for ordering.
 
-The scheduler only acts in `AUTOMATIC` mode, on a confirmed `GREEN`, with no command awaiting ACK, after `min_green_ms` (10 s). It switches to the other phase if that phase has at least one vehicle waiting and one of these holds, checked in this order:
+The scheduler acts only when all of these hold:
+- the junction is in `AUTOMATIC` mode;
+- the current stage is a confirmed `GREEN`;
+- no command is awaiting ACK;
+- `min_green_ms` (10 s) has passed.
+
+It switches to the other phase if that phase has at least one vehicle waiting and one of these holds, checked in this order:
 
 | Reason | Condition |
 | --- | --- |
@@ -94,15 +343,37 @@ It never switches toward an empty phase. The hysteresis keeps it from flapping w
 
 ### Signal stages (per change)
 
+```mermaid
+stateDiagram-v2
+    direction LR
+    GREEN --> YELLOW: change requested
+    YELLOW --> ALL_RED: ≥ 5 s after ACK
+    ALL_RED --> GREEN: ≥ 2 s after ACK, other phase
+    GREEN --> ALL_RED: fail-safe only
 ```
-GREEN ──► YELLOW (5 s) ──► ALL_RED (2 s) ──► GREEN (other phase)
-  │ each arrow = one controller command; the timer starts at its ACK
-  └──► fail-safe: any stage ──► ALL_RED immediately (the only GREEN→RED path)
-```
+
+Each arrow is one controller command, and its timer starts at the controller's ACK. Fail-safe takes any stage to ALL_RED immediately; from GREEN, that is the only GREEN→RED path.
 
 Yellow is at least 5000 ms and all-red at least 2000 ms. These are floors: `POST /api/junctions` rejects anything shorter. There is no direct GREEN→GREEN, and a junction never shows green on both phases.
 
 ### Modes
+
+```mermaid
+stateDiagram-v2
+    [*] --> DEGRADED: new junction or restart
+    state "In service" as service {
+        AUTOMATIC --> MANUAL: MANUAL_GREEN_REQUEST
+        MANUAL --> AUTOMATIC: TTL expires or RETURN_TO_AUTOMATIC
+        AUTOMATIC --> EMERGENCY: EMERGENCY arrives
+        MANUAL --> EMERGENCY: EMERGENCY arrives, override suspended
+        EMERGENCY --> MANUAL: cleared, override resumes
+        EMERGENCY --> AUTOMATIC: cleared or max hold
+    }
+    service --> DEGRADED: fault
+    DEGRADED --> service: all-red ACKed
+```
+
+<sub>A fault is a NACK, OFFLINE, ACK timeout or signal mismatch; an active emergency goes back to the front of its queue. Once the controller ACKs all-red, the junction resumes a queued emergency first, then an unexpired override, otherwise automatic. It never leaves DEGRADED on an operator's word.</sub>
 
 | Mode | Entered when | Left when |
 | --- | --- | --- |
@@ -115,28 +386,35 @@ Yellow is at least 5000 ms and all-red at least 2000 ms. These are floors: `POST
 
 | Situation | Policy |
 | --- | --- |
-| Conflicting operator commands | **Last accepted command wins.** A new `MANUAL_GREEN_REQUEST` replaces the current one: the old one is logged as `MANUAL_OVERRIDE_SUPERSEDED` with both operator ids, and the TTL restarts. If the new phase differs, the junction runs the full clearance sequence. Every command is processed in arrival order by the actor, so "last" is well defined. |
+| Conflicting operator commands | **Last accepted command wins.** A new `MANUAL_GREEN_REQUEST` replaces the current one. The old one is logged as `MANUAL_OVERRIDE_SUPERSEDED` with both operator ids, and the TTL restarts. If the new phase differs, the junction runs the full clearance sequence. The actor processes every command in arrival order, so "last" is well defined. |
 | Duplicate command (same `command_id`) | Applied once. Repeats return the original outcome, rejections included. |
 | Emergency during MANUAL | **Emergency wins.** The override is suspended, not discarded. When the emergency ends, the override resumes (`MANUAL_OVERRIDE_RESUMED`) if its TTL has not run out; otherwise the junction returns to AUTOMATIC. The TTL keeps running during the emergency, so an override cannot outlive what the operator asked for. |
 | Manual request during EMERGENCY or DEGRADED | Rejected with 409 (`EMERGENCY_ACTIVE` / `FAILSAFE_ACTIVE`) and audited as `COMMAND_REJECTED`. |
-| `RETURN_TO_AUTOMATIC` | MANUAL → AUTOMATIC (202). In AUTOMATIC it is a logged no-op (200). During an emergency it cancels a suspended override (202), or is a no-op if there is none. In DEGRADED it is rejected (409): fail-safe clears only on controller confirmation. |
+| `RETURN_TO_AUTOMATIC` | Depends on the mode: <ul><li>MANUAL: back to AUTOMATIC (202).</li><li>AUTOMATIC: a logged no-op (200).</li><li>During an emergency: cancels a suspended override (202), or is a no-op if there is none.</li><li>DEGRADED: rejected (409), because fail-safe clears only on controller confirmation.</li></ul> |
 | Manual override expiry | Checked on every tick. When the TTL passes, `MANUAL_OVERRIDE_EXPIRED` is logged and the junction returns to AUTOMATIC. The scheduler then moves from the current phase normally; expiry never forces an abrupt change. |
 | Two emergencies | First come, first served. Later ones queue (`EMERGENCY_QUEUED`) and are served FIFO as each one clears. An emergency that arrives during fail-safe is queued and served after recovery. |
 | Emergency that never clears | Released after `max_emergency_hold_ms` (`EMERGENCY_MAX_HOLD_REACHED`), so a stuck sensor cannot hold the junction forever. |
 
 ### Telemetry rules
 
-- Malformed payloads are rejected with 400 and nothing is written. An unknown junction returns 404. An approach that the junction doesn't have (for example WEST on a T-junction) returns 422.
-- Duplicate `event_id`s are deduplicated in the database and return `status: "duplicate"`.
-- `sequence_no` is tracked per vehicle:
+- **Bad requests.** A malformed payload is rejected with 400 and nothing is written. An unknown junction returns 404. An approach that the junction doesn't have returns 422, for example WEST on a T-junction.
+- **Duplicates.** Duplicate `event_id`s are deduplicated in the database and return `status: "duplicate"`.
+- **Sequence numbers.** `sequence_no` is tracked per vehicle:
   - an event that is not newer than the last one seen for that vehicle is `STALE` and changes nothing;
   - a clear that arrives before its arrival leaves a tombstone, so the late arrival is ignored (`LATE_ARRIVAL_IGNORED`) instead of creating a phantom vehicle;
-  - a newer arrival for a vehicle that is already waiting must agree with what is held for it. Same approach and class: `REPEATED_ARRIVAL`, only its sequence is refreshed. Another approach or another class: refused with 422 `VEHICLE_CONFLICT` and audited as `TELEMETRY_REJECTED`, and the vehicle stays where it is until its `VEHICLE_CLEARED` arrives. That report means a clear was lost or two devices share an id. The server can't tell which report is right, and guessing could move a vehicle off the approach it is really on or start an emergency preemption from a bad report.
-- Queues are always recomputed from the set of vehicles present, so they cannot drift or go negative. The database also enforces `CHECK (queue_* >= 0)`.
+  - a newer arrival for a vehicle that is already waiting must agree with what is held for it, as follows.
+- **A newer arrival for a waiting vehicle.**
+  - Same approach and class: `REPEATED_ARRIVAL`, and only its sequence is refreshed.
+  - Another approach or another class: refused with 422 `VEHICLE_CONFLICT` and audited as `TELEMETRY_REJECTED`. The vehicle stays where it is until its `VEHICLE_CLEARED` arrives.
+
+  A conflicting report means a clear was lost or two devices share an id. The server can't tell which report is right. Guessing could move a vehicle off the approach it is really on, or start an emergency preemption from a bad report.
+- **Queues.** Queues are always recomputed from the set of vehicles present, so they cannot drift or go negative. The database also enforces `CHECK (queue_* >= 0)`.
 
 ## 3. Crash Recovery Protocol
 
-**What is persisted** (`backend/data/interlock.db`, override with `DB_PATH`):
+### What is persisted
+
+The database is `backend/data/interlock.db`; override it with `DB_PATH`.
 
 | Table | Contents |
 | --- | --- |
@@ -151,14 +429,36 @@ Yellow is at least 5000 ms and all-red at least 2000 ms. These are floors: `POST
 
 SQLite runs in WAL mode with `synchronous = FULL`, so a committed transaction survives power loss. Each state change is a single transaction (section 1), so after a crash the file holds exactly the last committed decision and never half of one.
 
-**On restart.** The service loads every junction and puts each one through `RECOVER` before it accepts any traffic:
+### On restart
+
+```mermaid
+flowchart TB
+    start(["Process starts and loads every junction"])
+    abandon["Commands still SENT → ABANDONED"]
+    red["DEGRADED · PROCESS_RESTART<br/>command all-red"]
+    ack{"all-red<br/>ACKed?"}
+    em["EMERGENCY"]
+    man["MANUAL"]
+    auto["AUTOMATIC"]
+    start --> abandon --> red --> ack
+    ack -->|"no: retry with backoff"| red
+    ack -->|"yes, emergency queued"| em
+    ack -->|"yes, override unexpired"| man
+    ack -->|"yes, otherwise"| auto
+```
+
+The service loads every junction and puts each one through `RECOVER` before it accepts any traffic:
 
 1. A command still marked `SENT` is set to `ABANDONED`. The process that sent it is gone, so its ACK can never be matched, and a late ACK for it is ignored as stale.
 2. The junction enters `DEGRADED` with reason `PROCESS_RESTART` and commands **all-red**, whatever it was doing before.
 3. Vehicles, emergency queue and unexpired manual override are kept. Stage deadlines from the old process are discarded.
 4. Once the controller ACKs all-red, the junction resumes: a queued emergency first, then an unexpired manual override, otherwise automatic.
 
-**Killed mid-transition.** The same rule covers every case: *we don't know what the lamps show, so command all-red and wait for confirmation.*
+### Killed mid-transition
+
+The same rule covers every case:
+
+> *We don't know what the lamps show, so command all-red and wait for confirmation.*
 
 | Killed during… | What the disk says | What recovery does |
 | --- | --- | --- |
@@ -168,43 +468,45 @@ SQLite runs in WAL mode with `synchronous = FULL`, so a committed transaction su
 | Between commit and dispatch | command `SENT` but never left the process | same as above: abandoned and replaced, so nothing unrecorded reaches the PLC |
 | During the commit itself | previous transaction | the half-written transaction is rolled back by SQLite; the input was never acknowledged to its sender, who retries with the same id |
 
-A brand-new junction starts the same way (`COMMISSIONING`): it shows red until its controller has confirmed red once. Covered by *recovers a junction killed mid-transition through confirmed all-red* (`actor.test.ts`) and *reloads every junction from disk and forces each through all-red again* (`http.test.ts`).
+A brand-new junction starts the same way (`COMMISSIONING`): it shows red until its controller has confirmed red once. Two tests cover this:
+- *recovers a junction killed mid-transition through confirmed all-red* (`actor.test.ts`);
+- *reloads every junction from disk and forces each through all-red again* (`http.test.ts`).
 
-On real hardware the PLC must also fall back to all-red on its own watchdog when it loses the supervisory link. This server cannot guarantee that; see section 4.
+> [!NOTE]
+> On real hardware the PLC must also fall back to all-red on its own watchdog when it loses the supervisory link. This server cannot guarantee that; see section 4.
 
 ## 4. Assumptions / Questions / Requirement Issues
 
 - **Phases.** The brief's invariant puts NORTH+SOUTH in one group and EAST+WEST in the other. Junctions can be configured with 2–4 approaches (for example a T-junction without WEST), but the two groups are fixed. The original `phase_groups` option was removed: letting a client regroup directions could create conflicting greens.
-- **Telemetry needs `direction`.** The listed fields don't say which approach a vehicle is on, so `direction` is required (plus `junction_id`). `timestamp` is required (epoch ms or ISO 8601) and is stored, but waits and ordering use server receive time. Per-vehicle `sequence_no` gives event order.
+- **Telemetry needs `direction`.** The listed fields don't say which approach a vehicle is on, so `direction` is required, as is `junction_id`. `timestamp` is required too (epoch ms or ISO 8601) and is stored, but waits and ordering use server receive time. Per-vehicle `sequence_no` gives event order.
 - **"Never below zero"** is guaranteed by deriving counts from vehicle identities rather than incrementing and decrementing, and by a DB check constraint as a backstop.
 - **ACK semantics.** An ACK means "the controller says its outputs now equal this command". It can optionally carry `actual_signals`; if those differ from the command, that is a `SIGNAL_MISMATCH` and the junction fails safe. A NACK keeps the previous `actual`.
 - **Fail-safe retries.** In fail-safe, all-red is re-sent with backoff `ack_timeout · 2^(n-1)`, capped at 60 s, until the controller confirms. An operator cannot clear fail-safe by command; only controller confirmation can. This was a deliberate choice; a plant may want a supervised "acknowledge and resume" with a second person.
 - **Emergency vehicles are vehicles.** They queue and appear in counts like any other. The emergency preemption ends when that vehicle's `VEHICLE_CLEARED` arrives or when the max hold passes.
 - **Server time** drives all timers, from the steady clock described in section 1, so neither device clocks nor changes to the server's own clock can shorten a clearance interval. Multi-instance deployment is out of scope: one process owns a database file, and the version check guards against a second writer.
 - **Bay interlocks and AGVs.** The title mentions bay interlocks but the scope section only describes junction traffic. Bay door and dock interlocks are not modeled; they would be another actor type using the same pattern.
-- **Questions I would ask the plant:** should an operator be allowed to force all-red (a "stop all" button) from any mode? When an emergency arrives on the phase that is already green, should it hold that green (current behaviour: the scheduler pauses and the max-hold timer starts at once) or let normal scheduling continue? Who may cancel fail-safe, and does it need two people?
+- **Questions I would ask the plant:**
+  - Should an operator be allowed to force all-red (a "stop all" button) from any mode?
+  - When an emergency arrives on the phase that is already green, should it hold that green or let normal scheduling continue? Today the scheduler pauses and the max-hold timer starts at once.
+  - Who may cancel fail-safe, and does it need two people?
 
 ## 5. Implementation Status & Next Steps
 
 Safety and data consistency came before feature count. Where a gap could not be closed properly within the prototype, it is listed below with its impact rather than patched over.
 
-**Done**
+### Done
 
-- Domain engine with all four modes, clearance sequencing, scoring with starvation and hysteresis, emergency FIFO arbitration, manual override with TTL, supersede and resume, and fail-safe with backoff and recovery.
-- Hard-invariant guard on every commit; 3000-step randomized fuzz test.
-- SQLite persistence with versioned migrations, transactional commits, optimistic locking, DB-level idempotency, append-only and hash-chained audit log, restart recovery.
-- Timers that ignore system clock changes (steady clock), and refusal of contradictory vehicle reports (`VEHICLE_CONFLICT`) so queues and audit log never disagree.
-- REST API as specified, plus SSE live stream with a visible heartbeat, batch telemetry, history filters with cursor paging and facets, audit verification, controller command log, throughput statistics.
-- Simulated PLC with six behaviours (AUTO_ACK, DELAYED_ACK, NACK, OFFLINE, STUCK, MANUAL) per junction.
-- Operator console:
-  - live plan view (lit lamp = actual, caret = desired, dashed frame = unconfirmed) and alarm banner;
-  - traffic, override and controller panels with pending/disabled states;
-  - one-click concurrent stress test that verifies its own results;
-  - filterable journal and junction creation;
-  - offline handling: all controls disabled, timers frozen at the last snapshot instead of counting on, a silent stream detected and replaced, reconnection about 1 s after the server is back;
-  - responsive from 375 px to wide control-room screens.
-- Deployment: `vercel.json` for the console, whose build refuses a missing or plain-http API URL; a Docker image for the API (non-root, database on a volume, health check, clean shutdown); a CORS allowlist; settings validated at startup.
-- 65 automated tests (`npm test`).
+| Area | What is in place |
+| --- | --- |
+| **Domain engine** | All four modes, clearance sequencing, scoring with starvation and hysteresis, emergency FIFO arbitration, manual override with TTL, supersede and resume, and fail-safe with backoff and recovery. |
+| **Safety guard** | Hard-invariant guard on every commit; 3000-step randomized fuzz test. |
+| **Persistence** | SQLite with versioned migrations, transactional commits, optimistic locking, DB-level idempotency, append-only and hash-chained audit log, restart recovery. |
+| **Time and telemetry** | Timers that ignore system clock changes (steady clock), and refusal of contradictory vehicle reports (`VEHICLE_CONFLICT`) so queues and audit log never disagree. |
+| **API** | REST API as specified, plus: <ul><li>SSE live stream with a visible heartbeat;</li><li>batch telemetry;</li><li>history filters with cursor paging and facets;</li><li>audit verification;</li><li>controller command log;</li><li>throughput statistics.</li></ul> |
+| **PLC simulator** | Six behaviours per junction: AUTO_ACK, DELAYED_ACK, NACK, OFFLINE, STUCK, MANUAL. |
+| **Operator console** | <ul><li>Live plan view (lit lamp = actual, caret = desired, dashed frame = unconfirmed) and alarm banner.</li><li>Traffic, override and controller panels with pending/disabled states.</li><li>One-click concurrent stress test that verifies its own results.</li><li>Filterable journal and junction creation.</li><li>Offline handling: all controls disabled, timers frozen at the last snapshot instead of counting on, a silent stream detected and replaced, reconnection about 1 s after the server is back.</li><li>Responsive from 375 px to wide control-room screens.</li></ul> |
+| **Deployment** | <ul><li>`vercel.json` for the console, whose build refuses a missing or plain-http API URL.</li><li>A Docker image for the API: non-root, database on a volume, health check, clean shutdown.</li><li>A CORS allowlist.</li><li>Settings validated at startup.</li></ul> |
+| **Tests** | 65 automated tests (`npm test`); see [Testing](#testing). |
 
 ### Remaining items and known limitations
 
@@ -228,7 +530,9 @@ Ordered by safety impact first, then data consistency, then the rest.
 | 14 | **Test coverage** | Partial | There are no automated UI tests; the console was checked by hand in a browser, including server stop/start. Load testing stops at the 50-request burst test and the console's stress test, with no long soak run. | The safety logic lives in the backend, where it is unit-, fuzz- and end-to-end-tested. The console only displays state and forwards intents. |
 | 15 | **Bay / dock interlocks** | Not modelled | Named in the title, but not described in the scope (section 4). | They would be another actor type using the same pattern. |
 
-**Next**, in order:
+### Next
+
+In order:
 
 1. Real controller adapter (Modbus/TCP or OPC UA) with a PLC-side watchdog and actual-signal read-back independent of ACKs (items 1, 12).
 2. Storage health on `/health`, and dropping the PLC heartbeat after a failed commit (item 2).
@@ -242,6 +546,7 @@ Ordered by safety impact first, then data consistency, then the rest.
 
 ## 6. AI / Tool Usage
 
+> [!IMPORTANT]
 > ✏️ Review and edit this section before submitting: it should describe how *you* worked.
 
 - **OpenAI Codex** was used for the first version: scaffolding the workspace, the initial reducer, routes and dashboard.
@@ -252,13 +557,51 @@ Ordered by safety impact first, then data consistency, then the rest.
   - the simulated PLC and the test suite;
   - redesigning the console as an ISA-101-style HMI;
   - these docs.
-- All code was reviewed, run and tested locally (`npm test`, `npm run build`, manual browser checks of every scenario in the console). No hardware safety claim is made: this is a prototype and is **not certified for physical equipment**.
+- All code was reviewed, run and tested locally, with `npm test`, `npm run build` and manual browser checks of every scenario in the console. No hardware safety claim is made: this is a prototype and is **not certified for physical equipment**.
 
 ---
 
-## Running it
+## Testing
 
+```bash
+npm test             # 65 backend tests (Vitest)
 ```
+
+| Suite | Tests | What it covers |
+| --- | ---: | --- |
+| [`engine.test.ts`](backend/test/engine.test.ts) | 34 | The `decide` reducer, with a fake clock: commissioning and recovery · clearance sequence and timings · desired vs actual supervision · telemetry ordering and conflicts · scoring and switching · emergency preemption · operator commands · a 3000-step randomized invariant fuzz. |
+| [`http.test.ts`](backend/test/http.test.ts) | 18 | End to end through Fastify and SQLite: validation and safety floors · T-junction commissioning · idempotency and a 50-request burst · `VEHICLE_CONFLICT` · operator commands and the controller · history paging and stats · the concurrent stress scenario · SSE stream and ping · CORS allowlist · restart recovery. |
+| [`actor.test.ts`](backend/test/actor.test.ts) | 8 | The actor and the store together: serialization of 50 concurrent events · deduplication · persist-before-dispatch · append-only, tamper-evident audit log · `queue >= 0` in the schema · optimistic version conflicts · recovery mid-transition. |
+| [`config.test.ts`](backend/test/config.test.ts) | 3 | Startup settings: defaults, CORS origin normalisation, refusal of invalid values. |
+| [`clock.test.ts`](backend/test/clock.test.ts) | 2 | The steady clock: timers keep the real rate when the system clock changes, and time never goes backwards. |
+
+> [!NOTE]
+> The console has no automated UI tests yet (section 5, item 14). The safety logic lives in the backend, where it is tested; the console only displays state and forwards intents.
+
+## API at a glance
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Liveness and junction count |
+| `GET` | `/api/junctions` | All junctions (views) |
+| `POST` | `/api/junctions` | Create and configure a junction |
+| `GET` | `/api/junctions/:id` | One junction view |
+| `GET` | `/api/junctions/:id/stream` | Server-sent events: the view on every change |
+| `POST` | `/api/telemetry/events` | Vehicle arrival / clearance, single or batch |
+| `POST` | `/api/junctions/:id/commands` | `MANUAL_GREEN_REQUEST`, `RETURN_TO_AUTOMATIC` |
+| `POST` | `/api/controller/ack` | Controller response: `ACK`, `NACK`, `OFFLINE`, `DELAYED_ACK` |
+| `GET` `PUT` | `/api/junctions/:id/controller` | Simulated PLC behaviour, pending command, command log |
+| `GET` | `/api/junctions/:id/history` | Filterable, paged, append-only audit log |
+| `GET` | `/api/junctions/:id/history/facets` | Event types present, with counts |
+| `GET` | `/api/junctions/:id/history/verify` | Recompute the audit hash chain |
+| `GET` | `/api/junctions/:id/stats` | Throughput, waits, controller latency (SQL aggregates) |
+| `POST` | `/api/junctions/:id/tick` | Run one scheduler tick now (development aid) |
+
+Request and response bodies, status codes and every telemetry outcome are documented in [`docs/api.md`](docs/api.md). A ready-made Postman collection is in [`docs/factory-interlock.postman_collection.json`](docs/factory-interlock.postman_collection.json).
+
+## Scripts & configuration
+
+```bash
 npm install
 npm run dev            # backend (tsx watch, :3000) + Vite (:5173) with /api proxied
 npm test               # 65 backend tests
@@ -268,7 +611,7 @@ npm run seed           # create the database and junction-a without starting the
 npm run db:reset -w backend   # delete backend/data/
 ```
 
-| Variable | Default | |
+| Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `3000` | API port |
 | `HOST` | `0.0.0.0` | API bind address |
@@ -280,17 +623,6 @@ npm run db:reset -w backend   # delete backend/data/
 
 The API checks its settings at startup (`backend/src/config.ts`) and refuses to start on an invalid value. `TICK_MS=0`, for example, would switch off ACK timeouts.
 
-### A five-minute walkthrough
-
-1. **Normal cycle.** Add a truck on EAST while N/S is green. After min green, the plan shows N/S go yellow → all-red → E/W green. Each lamp lights only when the simulated PLC confirms it.
-2. **Emergency.** Pick *Emergency* on NORTH. The banner turns amber, the override panel locks, and N/S gets green through the full clearance sequence. Clear the vehicle and the junction returns to automatic.
-3. **Fault.** In *Signal controller*, choose NACK, then add a vehicle on the red phase. The junction goes to FAIL-SAFE: desired all-red, the lamps still show what the controller refused, and the banner counts down to the next retry. Switch back to AUTO ACK and watch it recover.
-4. **Race.** Press **Run concurrent stress test**. Five requests go out in the same tick and seven checks read the result back: no conflicting greens, the duplicate applied once, the stale clear ignored, emergency priority, hash chain intact.
-5. **Audit.** Filter the event journal by type, approach or mode; click a row for the full record; press *verify hash chain*.
-6. **Restart.** Stop the backend (the console shows NO LINK and disables controls), then start it again. The journal shows `PROCESS_RESTART` → all-red → resume.
-
-API details: [`docs/api.md`](docs/api.md). Postman collection: [`docs/factory-interlock.postman_collection.json`](docs/factory-interlock.postman_collection.json).
-
 ## Deploying
 
 Vercel serves the operator console, but the API can't run there. Vercel functions are short-lived, have no persistent disk, and run as many copies as traffic needs. The interlock needs the opposite on all three counts:
@@ -300,15 +632,24 @@ Vercel serves the operator console, but the API can't run there. Vercel function
 
 So the API ships as a container image that runs on any host with a persistent volume.
 
-```text
- browser ──https──► Vercel: static console (frontend/dist)
-    │
-    └──https, REST + SSE──► API container: Fastify + SQLite on a volume   (exactly one replica)
+```mermaid
+flowchart LR
+    browser(["Operator's browser"])
+    subgraph vercel ["Vercel"]
+        console["Static console<br/>frontend/dist"]
+    end
+    subgraph host ["Any container host"]
+        api["API container<br/>Fastify + SQLite<br/><b>exactly one replica</b>"]
+        vol[("/data volume")]
+        api --- vol
+    end
+    browser -- "https" --> console
+    browser -- "https · REST + SSE" --> api
 ```
 
 ### 1. API (Docker)
 
-```
+```bash
 docker build -t interlock-api .
 docker run -d --name interlock-api --restart unless-stopped \
   -p 3000:3000 -v interlock-data:/data \
@@ -318,10 +659,12 @@ docker run -d --name interlock-api --restart unless-stopped \
 
 - **What's in the image.** Only the compiled API and its production dependencies. It runs as the unprivileged `node` user, reports health on `GET /health`, and closes the database cleanly on `SIGTERM`.
 - **Storage.** The database lives in `/data`. Mount a volume there, or every redeploy starts from an empty database.
-- **One copy only.** Run **one** container per volume and never autoscale it (section 5, item 7).
 - **HTTPS.** Serve the API over HTTPS; most hosts terminate TLS for you. The console is served over https, and browsers block plain-http calls from it.
 - **Proxies.** Any proxy in front must not buffer `text/event-stream` responses. The API sends `X-Accel-Buffering: no`, and its 5 s ping keeps idle timeouts from closing the stream.
 - **First start and restarts.** A fresh volume starts with `junction-a`. A restart reloads every junction and puts it through all-red (section 3).
+
+> [!IMPORTANT]
+> **One copy only.** Run **one** container per volume and never autoscale it (section 5, item 7).
 
 ### 2. Console (Vercel)
 
@@ -330,12 +673,26 @@ docker run -d --name interlock-api --restart unless-stopped \
 3. Deploy. If `VITE_API_URL` is missing, not https, or has a path, the build fails and explains why, instead of publishing a console that can only show NO LINK.
 4. Add the console's URL to the API's `CORS_ORIGINS` and restart the container. Preview deployments get their own URLs: add the ones you use (comma-separated), or point previews at a separate API.
 
-`vercel.json` also adds long-lived caching for the hashed files in `/assets`, and security headers: no framing, no MIME sniffing, a strict referrer policy, and no camera, microphone or location.
+`vercel.json` also adds long-lived caching for the hashed files in `/assets`. It sets security headers too:
+- no framing;
+- no MIME sniffing;
+- a strict referrer policy;
+- no camera, microphone or location.
 
 ### 3. Check it
 
 - `https://<api>/health` returns `{"status":"ok",...}`.
-- The console's top bar shows `LINK · SSE`. `LINK · POLLING` means something on the way is blocking or buffering the stream. `NO LINK` usually means a wrong `VITE_API_URL` or a missing `CORS_ORIGINS` entry; the browser console names the CORS error.
+- The console's top bar shows the link state:
+  - `LINK · SSE` means the live stream works.
+  - `LINK · POLLING` means something on the way is blocking or buffering the stream.
+  - `NO LINK` usually means a wrong `VITE_API_URL` or a missing `CORS_ORIGINS` entry; the browser console names the CORS error.
 - A vehicle added in *Traffic simulation* appears in the queue within a second.
 
+> [!CAUTION]
 > The deployed API has no authentication (section 5, item 6): anyone with its URL can drive the simulated junctions. That is fine for a demo of the simulator. Never connect it to real equipment.
+
+---
+
+<div align="center">
+<sub>Built for the CSI Smart Tech backend assessment · prototype, not certified for physical equipment · <a href="#factory-floor-traffic--bay-interlock-system">back to top ↑</a></sub>
+</div>
