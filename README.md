@@ -184,7 +184,7 @@ On real hardware the PLC must also fall back to all-red on its own watchdog when
 - **Bay interlocks and AGVs.** The title mentions bay interlocks but the scope section only describes junction traffic. Bay door and dock interlocks are not modeled; they would be another actor type using the same pattern.
 - **Questions I would ask the plant:** should an operator be allowed to force all-red (a "stop all" button) from any mode? When an emergency arrives on the phase that is already green, should it hold that green (current behaviour: the scheduler pauses and the max-hold timer starts at once) or let normal scheduling continue? Who may cancel fail-safe, and does it need two people?
 
-## 5. Implementation Status & Remaining Items
+## 5. Implementation Status & Next Steps
 
 Safety and data consistency came before feature count. Where a gap could not be closed properly within the prototype, it is listed below with its impact rather than patched over.
 
