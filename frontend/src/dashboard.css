@@ -42,16 +42,235 @@
 .error .textbutton {
   margin-left: auto;
 }
+main,
+.panel,
+.metrics,
+.columns,
+.create-form,
+.table,
+.actions,
+.panelhead,
+header {
+  min-width: 0;
+}
+.panelhead {
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.panelhead select,
+.filters select,
+.create-form input,
+.actions select {
+  max-width: 100%;
+  min-width: 0;
+}
+.thead > *,
+.tr > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tr > span {
+  line-height: 1.45;
+}
+button,
+select,
+.create-form input {
+  min-height: 40px;
+}
+.table {
+  width: 100%;
+  overflow-x: auto;
+}
+.thead,
+.tr {
+  min-width: 0;
+}
 @media (max-width: 650px) {
-  .create-form {
-    grid-template-columns: 1fr;
+  main {
+    padding-inline: clamp(12px, 4vw, 22px);
   }
-  .filters {
-    max-width: 55%;
-    flex-direction: column;
+  header {
+    min-height: 68px;
+    height: auto;
+    gap: 8px;
   }
-  .actions select,
+  .brand,
+  .topright {
+    gap: 8px;
+  }
+  .brand b {
+    font-size: 12px;
+  }
+  .brand small {
+    font-size: 8px;
+    letter-spacing: 0.5px;
+  }
+  .live {
+    font-size: 9px;
+  }
+  .topright {
+    flex-shrink: 0;
+  }
+  .panelhead {
+    align-items: flex-start;
+  }
+  .panelhead > select {
+    width: 100%;
+  }
+  .actions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .actions > * {
+    grid-column: auto !important;
+    width: 100%;
+  }
+  .actions select {
+    grid-column: auto;
+  }
   .actions button.stress {
     grid-column: auto;
+  }
+  .formrow {
+    grid-template-columns: minmax(88px, 0.65fr) minmax(0, 1fr);
+    gap: 8px;
+  }
+  .filters {
+    width: 100%;
+    max-width: none;
+    flex-direction: row;
+  }
+  .filters select {
+    flex: 1 1 0;
+    width: 50%;
+  }
+  .create-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .create-form button {
+    width: 100%;
+  }
+  .pending {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  footer {
+    flex-direction: column;
+    gap: 6px;
+    line-height: 1.6;
+  }
+}
+@media (max-width: 420px) {
+  main {
+    padding-inline: 10px;
+  }
+  header {
+    min-height: 62px;
+  }
+  .logo {
+    width: 31px;
+    height: 31px;
+  }
+  .brand b {
+    font-size: 10px;
+    letter-spacing: 1px;
+  }
+  .brand small {
+    font-size: 7px;
+  }
+  .topright {
+    gap: 4px;
+  }
+  .live {
+    font-size: 8px;
+    gap: 4px;
+  }
+  .avatar {
+    width: 25px;
+    height: 25px;
+  }
+  .welcome {
+    padding-block: 26px 20px;
+  }
+  .eyebrow {
+    font-size: 8px;
+    flex-wrap: wrap;
+  }
+  h1 {
+    font-size: clamp(30px, 10vw, 40px);
+    letter-spacing: -1.4px;
+  }
+  .metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .metrics article {
+    padding: 10px;
+  }
+  .metric-label {
+    gap: 4px;
+    font-size: 7px;
+    letter-spacing: 0.5px;
+  }
+  .metric-label svg {
+    width: 13px;
+    height: 13px;
+    flex: 0 0 auto;
+  }
+  .metrics .online,
+  .metrics .mode {
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .panel {
+    padding: 12px;
+  }
+  .map {
+    height: 300px;
+  }
+  .west {
+    left: 4px;
+  }
+  .east {
+    right: 4px;
+  }
+  .thead,
+  .tr {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr) minmax(0, 0.9fr);
+    gap: 6px;
+    padding-inline: 4px;
+    font-size: 8px;
+  }
+  .thead span:nth-child(2),
+  .tr span:nth-child(2) {
+    display: none;
+  }
+  .filters {
+    flex-direction: column;
+  }
+  .filters select {
+    width: 100%;
+  }
+  .error {
+    font-size: 9px;
+    overflow-wrap: anywhere;
+  }
+}
+@media (max-width: 340px) {
+  .brand small,
+  .avatar {
+    display: none;
+  }
+  .live {
+    max-width: 82px;
+  }
+  .legend {
+    font-size: 7px;
+    gap: 7px;
+  }
+  .approach span {
+    font-size: 8px;
+  }
+  .approach small {
+    font-size: 7px;
   }
 }
