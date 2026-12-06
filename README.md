@@ -15,9 +15,11 @@ Requires **Node.js 22.13 or newer** (the built-in `node:sqlite` module; no nativ
 | `backend/src/application/` | `JunctionActor` (per-junction serial queue), `InterlockService` (boot, ticker, routing), ports |
 | `backend/src/infra/` | SQLite schema and migrations, `InterlockStore` (transactional commit, audit hash chain, queries), simulated PLC, steady clock |
 | `backend/src/http/` | Fastify routes, zod request schemas, JSON view of a junction |
-| `backend/test/` | 61 tests: engine (incl. a 3000-step randomized invariant fuzz), actor/persistence, HTTP end-to-end, clock |
+| `backend/src/index.ts`, `config.ts` | Process entry point; environment settings, validated at startup |
+| `backend/test/` | 65 tests: engine (incl. a 3000-step randomized invariant fuzz), actor/persistence, HTTP end-to-end, clock, config |
 | `frontend/src/` | React operator console (plan view, controls, stress test, journal) |
 | `docs/` | [`api.md`](docs/api.md) and a Postman collection |
+| `vercel.json`, `Dockerfile` | Deployment: the console on Vercel, the API as a container (see [Deploying](#deploying)) |
 
 ---
 
@@ -201,7 +203,8 @@ Safety and data consistency came before feature count. Where a gap could not be 
   - filterable journal and junction creation;
   - offline handling: all controls disabled, timers frozen at the last snapshot instead of counting on, a silent stream detected and replaced, reconnection about 1 s after the server is back;
   - responsive from 375 px to wide control-room screens.
-- 61 automated tests (`npm test`).
+- Deployment: `vercel.json` for the console, whose build refuses a missing or plain-http API URL; a Docker image for the API (non-root, database on a volume, health check, clean shutdown); a CORS allowlist; settings validated at startup.
+- 65 automated tests (`npm test`).
 
 ### Remaining items and known limitations
 
@@ -214,8 +217,8 @@ Ordered by safety impact first, then data consistency, then the rest.
 | 3 | **Fail-safe skips yellow** | By design | Entering fail-safe from GREEN commands all-red at once (the only GREEN→RED path), so drivers get no yellow warning. | Once the controller can't be trusted, the priority is red as fast as possible. A plant that wants yellow first would change one transition in `engine.ts` and in the guard. This is an open question for the plant (section 4). |
 | 4 | **Lost `VEHICLE_CLEARED`** | No presence timeout | A vehicle whose clear never arrives stays queued. Its phase keeps getting green time, and its growing wait feeds the starvation bonus. If the same vehicle later reports from another approach, it is refused (`VEHICLE_CONFLICT`) rather than moved. | Re-sending the clear fixes it (it is idempotent). An emergency that never clears is released after `max_emergency_hold_ms`. A presence timeout, or an audited operator "remove vehicle" command, is under Next; both need the plant to decide who may remove a vehicle. |
 | 5 | **Very late arrivals** | Bounded | A clear that arrives before its arrival is remembered for 15 min (`departed_retention_ms`, `model.ts`). An arrival delayed longer than that creates a phantom vehicle (see item 4). | The memory stays bounded, and 15 min is far beyond any realistic delay on a plant network. |
-| 6 | **No authentication or authorization** | Not implemented | `operator_id` is self-declared. Anyone who can reach the port can send telemetry, operator commands or controller ACKs. CORS accepts any origin. | Out of scope for the prototype: run it only on an isolated network. AuthN/RBAC is under Next. |
-| 7 | **Single process per database** | By design | A second server on the same file would run its own ticker. The version check makes the losing writer reload instead of overwriting, but nothing elects a leader, so the two would keep conflicting. | Run one process per database file. PostgreSQL with row or advisory locks is the path to several nodes. |
+| 6 | **No authentication or authorization** | Not implemented | `operator_id` is self-declared. Anyone who can reach the port can send telemetry, operator commands or controller ACKs. `CORS_ORIGINS` stops other websites from driving the API through a visitor's browser, but CORS does nothing against scripts. | Out of scope for the prototype: run it on an isolated network, or publicly only as a demo of the simulator. Without `CORS_ORIGINS` any origin is allowed, and the server warns about it at startup in production. AuthN/RBAC is under Next. |
+| 7 | **Single process per database** | By design | A second server on the same file would run its own ticker. The version check makes the losing writer reload instead of overwriting, but nothing elects a leader, so the two would keep conflicting. | Run one process per database file: one container per volume, never autoscaled (see [Deploying](#deploying)). PostgreSQL with row or advisory locks is the path to several nodes. |
 | 8 | **Live view freshness** | Bounded | If the live stream dies without an error (half-open connection), the console notices within 12 s and switches to polling. Until then it shows the last state it received. | The server pings every 5 s. A full server outage is caught sooner by the junction-list poll (≤ 2.5 s): the console then shows NO LINK, disables controls and freezes its timers. |
 | 9 | **Simulator ACK bookkeeping** | Simulator only | A manual ACK from the console updates the simulated lamp outputs before the ACK reaches the junction's queue. If a newer command overtakes it, the simulator can briefly show outputs the engine never confirmed. | The engine still treats the overtaken ACK as stale and ignores it. Only the simulator's own record of its lamps is affected, until the next command it applies. A real adapter would read lamp state from the controller. |
 | 10 | **Steady-clock drift** | Accepted | Timers are unaffected, but stored and displayed timestamps can drift from wall time by however much the OS has corrected its clock since boot. | Reset at every restart. Timestamps are for audit and display. Ordering uses the actor queue and the audit row id, never wall time. |
@@ -258,7 +261,7 @@ Ordered by safety impact first, then data consistency, then the rest.
 ```
 npm install
 npm run dev            # backend (tsx watch, :3000) + Vite (:5173) with /api proxied
-npm test               # 61 backend tests
+npm test               # 65 backend tests
 npm run build          # typecheck + build both packages
 npm start              # serve the built console and API from :3000
 npm run seed           # create the database and junction-a without starting the server
@@ -268,10 +271,14 @@ npm run db:reset -w backend   # delete backend/data/
 | Variable | Default | |
 | --- | --- | --- |
 | `PORT` | `3000` | API port |
-| `DB_PATH` | `<cwd>/data/interlock.db` | SQLite file |
-| `TICK_MS` | `200` | scheduler / timeout tick |
+| `HOST` | `0.0.0.0` | API bind address |
+| `DB_PATH` | `<cwd>/data/interlock.db` (`/data/interlock.db` in Docker) | SQLite file |
+| `TICK_MS` | `200` | scheduler / timeout tick, 10–1000 ms |
+| `CORS_ORIGINS` | any origin | comma-separated browser origins allowed to call the API, such as the Vercel console's URL. Set it in production. |
 | `API_TARGET` | `http://localhost:3000` | where the Vite dev server proxies `/api` |
-| `VITE_API_URL` | same origin | API base URL baked into a production build |
+| `VITE_API_URL` | same origin | API origin baked into a console build; required on Vercel ([`frontend/.env.example`](frontend/.env.example)) |
+
+The API checks its settings at startup (`backend/src/config.ts`) and refuses to start on an invalid value. `TICK_MS=0`, for example, would switch off ACK timeouts.
 
 ### A five-minute walkthrough
 
@@ -283,3 +290,52 @@ npm run db:reset -w backend   # delete backend/data/
 6. **Restart.** Stop the backend (the console shows NO LINK and disables controls), then start it again. The journal shows `PROCESS_RESTART` → all-red → resume.
 
 API details: [`docs/api.md`](docs/api.md). Postman collection: [`docs/factory-interlock.postman_collection.json`](docs/factory-interlock.postman_collection.json).
+
+## Deploying
+
+Vercel serves the operator console, but the API can't run there. Vercel functions are short-lived, have no persistent disk, and run as many copies as traffic needs. The interlock needs the opposite on all three counts:
+- one always-on process, because the 200 ms ticker is what fires ACK timeouts and stage deadlines;
+- a disk for SQLite;
+- a single owner for each junction's queue.
+
+So the API ships as a container image that runs on any host with a persistent volume.
+
+```text
+ browser ──https──► Vercel: static console (frontend/dist)
+    │
+    └──https, REST + SSE──► API container: Fastify + SQLite on a volume   (exactly one replica)
+```
+
+### 1. API (Docker)
+
+```
+docker build -t interlock-api .
+docker run -d --name interlock-api --restart unless-stopped \
+  -p 3000:3000 -v interlock-data:/data \
+  -e CORS_ORIGINS=https://<your-console>.vercel.app \
+  interlock-api
+```
+
+- **What's in the image.** Only the compiled API and its production dependencies. It runs as the unprivileged `node` user, reports health on `GET /health`, and closes the database cleanly on `SIGTERM`.
+- **Storage.** The database lives in `/data`. Mount a volume there, or every redeploy starts from an empty database.
+- **One copy only.** Run **one** container per volume and never autoscale it (section 5, item 7).
+- **HTTPS.** Serve the API over HTTPS; most hosts terminate TLS for you. The console is served over https, and browsers block plain-http calls from it.
+- **Proxies.** Any proxy in front must not buffer `text/event-stream` responses. The API sends `X-Accel-Buffering: no`, and its 5 s ping keeps idle timeouts from closing the stream.
+- **First start and restarts.** A fresh volume starts with `junction-a`. A restart reloads every junction and puts it through all-red (section 3).
+
+### 2. Console (Vercel)
+
+1. Import the repository in Vercel and leave Root Directory at the repository root. `vercel.json` sets the install command, build command and output folder (`frontend/dist`).
+2. Under Settings → Environment Variables, set `VITE_API_URL` to the API's public origin, for example `https://interlock-api.example.com` (https, no path). It is baked in at build time, so redeploy after changing it.
+3. Deploy. If `VITE_API_URL` is missing, not https, or has a path, the build fails and explains why, instead of publishing a console that can only show NO LINK.
+4. Add the console's URL to the API's `CORS_ORIGINS` and restart the container. Preview deployments get their own URLs: add the ones you use (comma-separated), or point previews at a separate API.
+
+`vercel.json` also adds long-lived caching for the hashed files in `/assets`, and security headers: no framing, no MIME sniffing, a strict referrer policy, and no camera, microphone or location.
+
+### 3. Check it
+
+- `https://<api>/health` returns `{"status":"ok",...}`.
+- The console's top bar shows `LINK · SSE`. `LINK · POLLING` means something on the way is blocking or buffering the stream. `NO LINK` usually means a wrong `VITE_API_URL` or a missing `CORS_ORIGINS` entry; the browser console names the CORS error.
+- A vehicle added in *Traffic simulation* appears in the queue within a second.
+
+> The deployed API has no authentication (section 5, item 6): anyone with its URL can drive the simulated junctions. That is fine for a demo of the simulator. Never connect it to real equipment.

@@ -1,0 +1,9 @@
+# Allowlist: the image needs the lockfile, the workspace manifests and the backend sources only.
+# Anything else (local databases, .env files, node_modules, docs) stays out of the build context.
+*
+!package.json
+!package-lock.json
+!backend/package.json
+!backend/tsconfig.json
+!backend/src/
+!frontend/package.json

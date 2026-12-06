@@ -35,6 +35,8 @@ export interface AppOptions {
   seed?: boolean;
   /** live-stream heartbeat interval; the console treats ~2.5 missed pings as a dead stream */
   streamHeartbeatMs?: number;
+  /** exact browser origins allowed to call the API (CORS); undefined = any origin, for development */
+  corsOrigins?: string[];
 }
 
 const fail = (reply: FastifyReply, http: number, code: string, message: string, extra: object = {}) =>
@@ -58,7 +60,11 @@ export async function buildApp(opts: AppOptions = {}) {
     store.db.close();
   });
 
-  await app.register(cors, { origin: true });
+  // The console is served from another origin in production (Vercel), so the API answers CORS for
+  // the listed origins only. The live stream writes its own headers and uses the same rule.
+  const allowOrigin = (origin: string | undefined): origin is string =>
+    !!origin && (!opts.corsOrigins || opts.corsOrigins.includes(origin));
+  await app.register(cors, { origin: opts.corsOrigins ?? true });
   if (opts.staticDir && existsSync(opts.staticDir))
     await app.register(fastifyStatic, { root: opts.staticDir, wildcard: false });
 
@@ -117,7 +123,7 @@ export async function buildApp(opts: AppOptions = {}) {
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
       "x-accel-buffering": "no",
-      ...(origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {}),
+      ...(allowOrigin(origin) ? { "access-control-allow-origin": origin, vary: "Origin" } : {}),
     });
     const push = () => res.write(`event: state\ndata: ${JSON.stringify(view(id))}\n\n`);
     push();

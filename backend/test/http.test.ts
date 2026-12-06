@@ -340,6 +340,38 @@ describe("live stream", () => {
   });
 });
 
+describe("CORS allowlist", () => {
+  let locked: Awaited<ReturnType<typeof buildApp>>["app"];
+  let address: string;
+  beforeAll(async () => {
+    const opts = { dbPath: join(dir, "cors.sqlite"), clock, tickMs: 0, seed: true, corsOrigins: ["https://console.example"] };
+    locked = (await buildApp(opts)).app;
+    address = await locked.listen({ port: 0, host: "127.0.0.1" });
+  });
+  afterAll(() => locked.close());
+
+  it("answers CORS only for the listed console origin, on the live stream too", async () => {
+    const read = (origin: string) => locked.inject({ method: "GET", url: "/api/junctions", headers: { origin } });
+    expect((await read("https://console.example")).headers["access-control-allow-origin"]).toBe("https://console.example");
+    expect((await read("https://other.example")).headers["access-control-allow-origin"]).toBeUndefined();
+    const preflight = await locked.inject({
+      method: "OPTIONS",
+      url: "/api/telemetry/events",
+      headers: { origin: "https://other.example", "access-control-request-method": "POST", "access-control-request-headers": "content-type" },
+    });
+    expect(preflight.headers["access-control-allow-origin"]).toBeUndefined();
+
+    const stream = async (origin: string) => {
+      const ctrl = new AbortController();
+      const res = await fetch(`${address}/api/junctions/junction-a/stream`, { signal: ctrl.signal, headers: { origin } });
+      ctrl.abort();
+      return res.headers.get("access-control-allow-origin");
+    };
+    expect(await stream("https://console.example")).toBe("https://console.example");
+    expect(await stream("https://other.example")).toBeNull();
+  });
+});
+
 describe("restart", () => {
   it("reloads every junction from disk and forces each through all-red again", async () => {
     const before = await state("junction-b");

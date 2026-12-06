@@ -1,6 +1,6 @@
 # HTTP API
 
-Base URL: `http://localhost:3000`. Request and response bodies are JSON, and every timestamp is epoch milliseconds (server clock). A ready-made Postman collection is in [`factory-interlock.postman_collection.json`](factory-interlock.postman_collection.json): import it, run **Create junction**, then try the rest in order.
+Base URL: `http://localhost:3000` locally, or the API container's public URL when deployed. Browsers may call it only from the origins listed in `CORS_ORIGINS` (any origin if it is unset); this includes the live stream. Request and response bodies are JSON, and every timestamp is epoch milliseconds (server clock). A ready-made Postman collection is in [`factory-interlock.postman_collection.json`](factory-interlock.postman_collection.json): import it, run **Create junction**, then try the rest in order.
 
 Clients send **intents** (a vehicle arrived, an operator wants green), never signal states. The server decides what the lamps should show and tells the controller.
 
