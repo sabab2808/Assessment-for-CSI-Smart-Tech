@@ -258,6 +258,31 @@ describe("telemetry ingestion", () => {
     expect(sim.s.queues.EAST).toBe(1);
   });
 
+  it("refuses a newer arrival that puts a waiting vehicle on another approach or class", () => {
+    const sim = new Sim().boot();
+    sim.arrive("v", "EAST", "TRUCK", 1);
+    const before = structuredClone(sim.s.vehicles);
+
+    sim.arrive("v", "NORTH", "TRUCK", 2); // the clear for EAST was missed
+    expect(sim.last.outcome).toBe("REJECTED");
+    expect(sim.last.rejection?.code).toBe("VEHICLE_CONFLICT");
+    expect(sim.s.vehicles.v.direction).toBe("EAST");
+    expect(sim.s.queues).toMatchObject({ EAST: 1, NORTH: 0 });
+    expect(sim.s.vehicles).toEqual(before); // nothing half-applied, not even the sequence number
+    expect(sim.audit.at(-1)).toMatchObject({ type: "TELEMETRY_REJECTED", detail: { present_direction: "EAST", reported_direction: "NORTH" } });
+
+    sim.arrive("v", "EAST", "EMERGENCY", 3); // same approach, different class: no silent preemption
+    expect(sim.last.rejection?.code).toBe("VEHICLE_CONFLICT");
+    expect(sim.s.mode).toBe("AUTOMATIC");
+
+    sim.arrive("v", "EAST", "TRUCK", 4); // consistent repeat is still accepted as a refresh
+    expect(sim.last.outcome).toBe("REPEATED_ARRIVAL");
+    sim.clear("v", "EAST", 5);
+    sim.arrive("v", "NORTH", "TRUCK", 6); // after the clear, the next trip is fine
+    expect(sim.last.outcome).toBe("APPLIED");
+    expect(sim.s.queues).toMatchObject({ EAST: 0, NORTH: 1 });
+  });
+
   it("forgets departed vehicles after the retention window", () => {
     const sim = new Sim({ ...cfg, departed_retention_ms: 1000 }).boot();
     sim.arrive("v", "EAST");

@@ -23,7 +23,11 @@ export function App() {
   const live = useLiveJunction(selected);
   const j = live.junction;
   useTicker(250);
-  const now = live.serverNow();
+  const offline = online === false;
+  // Without a link we don't know what happened since the last snapshot, so timers and waits are
+  // shown as of that snapshot instead of counting on as if they were live. The top-bar clock keeps running.
+  const clockNow = live.serverNow();
+  const now = offline && j ? j.server_time : clockNow;
 
   // keep the selection valid and mirrored in the URL
   useEffect(() => {
@@ -39,6 +43,17 @@ export function App() {
     return () => removeEventListener("hashchange", onHash);
   }, []);
   useEffect(() => localStorage.setItem("operator", operator), [operator]);
+  // Junction data (stream or 1 s poll) can come back long before the list poll's backed-off retry:
+  // a fresh snapshot while marked offline means the server is reachable, so re-check the link at once.
+  useEffect(() => {
+    if (offline && live.lastUpdate) void reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live.lastUpdate]);
+  // And the other way round: a failed junction poll means the link may be down, so don't wait for the list poll.
+  useEffect(() => {
+    if (live.transport === "offline" && online) void reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live.transport]);
   useEffect(() => {
     setGhosts([]);
     setRejection(null);
@@ -67,7 +82,6 @@ export function App() {
   const { run, pending, notes, reset } = useActions(onError);
   useEffect(reset, [selected, reset]);
 
-  const offline = online === false;
   const alarm = alarmFor(j, online, lastOkAt, retryAt, now);
   const common = j && { j, now, run, pending, notes, operator, onState: live.accept };
 
@@ -82,7 +96,7 @@ export function App() {
         setOperator={setOperator}
         transport={live.transport}
         online={online}
-        serverNow={now}
+        serverNow={clockNow}
       />
       <AlarmBanner alarm={alarm} rejection={rejection} onDismiss={() => setRejection(null)} />
 

@@ -7,6 +7,7 @@ import type { ServerResponse } from "node:http";
 import { SafetyViolation, type Input } from "../domain/engine.js";
 import { openDatabase } from "../infra/database.js";
 import { InterlockStore, VersionConflict } from "../infra/store.js";
+import { steadyClock } from "../infra/clock.js";
 import { AlreadyExists, InterlockService, NotFound } from "../application/service.js";
 import { DEFAULT_PROFILE } from "../application/ports.js";
 import { junctionView } from "./view.js";
@@ -32,13 +33,16 @@ export interface AppOptions {
   /** serve the built operator console from this folder */
   staticDir?: string;
   seed?: boolean;
+  /** live-stream heartbeat interval; the console treats ~2.5 missed pings as a dead stream */
+  streamHeartbeatMs?: number;
 }
 
 const fail = (reply: FastifyReply, http: number, code: string, message: string, extra: object = {}) =>
   reply.code(http).send({ error: { code, message }, ...extra });
 
 export async function buildApp(opts: AppOptions = {}) {
-  const clock = opts.clock ?? Date.now;
+  const clock = opts.clock ?? steadyClock();
+  const heartbeatMs = opts.streamHeartbeatMs ?? 5_000;
   const app = Fastify({ logger: opts.logger ?? false, forceCloseConnections: true });
   const store = new InterlockStore(openDatabase(opts.dbPath));
   const service = new InterlockService(store, clock, (e) => app.log.error(e));
@@ -118,7 +122,10 @@ export async function buildApp(opts: AppOptions = {}) {
     const push = () => res.write(`event: state\ndata: ${JSON.stringify(view(id))}\n\n`);
     push();
     const unsubscribe = actor.subscribe(push);
-    const heartbeat = setInterval(() => res.write(": keep-alive\n\n"), 15_000);
+    // A named event rather than an SSE comment: comments never reach the page, so the console could not
+    // tell a quiet stream from a dead one (half-open TCP, or a proxy that keeps its client side open after
+    // the server dies) and would keep showing a frozen state as live. The console reconnects when pings stop.
+    const heartbeat = setInterval(() => res.write(`event: ping\ndata: ${clock()}\n\n`), heartbeatMs);
     streams.add(res);
     req.raw.on("close", () => {
       unsubscribe();

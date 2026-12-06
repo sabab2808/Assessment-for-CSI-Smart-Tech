@@ -8,6 +8,7 @@ import {
 } from "../domain/engine.js";
 import { InterlockStore } from "../infra/store.js";
 import { SimulatedPlc } from "../infra/simulated-plc.js";
+import { steadyClock } from "../infra/clock.js";
 import { JunctionActor, type SubmitResult } from "./actor.js";
 import {
   DEFAULT_PROFILE,
@@ -32,7 +33,7 @@ export class InterlockService {
 
   constructor(
     readonly store: InterlockStore,
-    readonly clock: () => number = Date.now,
+    readonly clock: () => number = steadyClock(),
     private readonly onError: (e: unknown) => void = console.error,
   ) {
     this.plc = new SimulatedPlc(

@@ -12,7 +12,7 @@ let built: Awaited<ReturnType<typeof buildApp>>;
 let app: Awaited<ReturnType<typeof buildApp>>["app"];
 
 beforeAll(async () => {
-  built = await buildApp({ dbPath, clock, tickMs: 0, seed: false });
+  built = await buildApp({ dbPath, clock, tickMs: 0, seed: false, streamHeartbeatMs: 50 });
   app = built.app;
   await app.ready();
 });
@@ -131,6 +131,20 @@ describe("telemetry", () => {
     const iso = event("junction-b", { vehicle_id: "truck-1", event_type: "VEHICLE_CLEARED", sequence_no: 6, timestamp: "2026-12-06T10:00:00Z" });
     expect((await post("/api/telemetry/events", iso)).json().status).toBe("accepted");
     expect((await state("junction-b")).queues.EAST).toBe(0);
+  });
+
+  it("refuses with 422 an arrival that would move a waiting vehicle to another approach", async () => {
+    const arrive = event("junction-b", { vehicle_id: "agv-9", direction: "NORTH", sequence_no: 1 });
+    expect((await post("/api/telemetry/events", arrive)).statusCode).toBe(200);
+    const before = await state("junction-b");
+    const moved = await post("/api/telemetry/events", event("junction-b", { vehicle_id: "agv-9", direction: "SOUTH", sequence_no: 2 }));
+    expect(moved.statusCode).toBe(422);
+    expect(moved.json()).toMatchObject({ status: "rejected", outcome: "REJECTED", error: { code: "VEHICLE_CONFLICT" } });
+    const after = await state("junction-b");
+    expect(after.queues).toEqual(before.queues);
+    expect(after.vehicles.find((v: { vehicle_id: string }) => v.vehicle_id === "agv-9")?.direction).toBe("NORTH");
+    const clear = event("junction-b", { vehicle_id: "agv-9", event_type: "VEHICLE_CLEARED", direction: "NORTH", sequence_no: 3 });
+    expect((await post("/api/telemetry/events", clear)).json().status).toBe("accepted");
   });
 
   it("accepts a batch and processes it in order", async () => {
@@ -269,17 +283,38 @@ describe("concurrent stress scenario", () => {
 });
 
 describe("live stream", () => {
+  let address: string;
+  beforeAll(async () => {
+    address = await app.listen({ port: 0, host: "127.0.0.1" });
+  });
+
+  /** Opens a stream and returns a reader of whole SSE frames: { event, data }. */
+  const open = async (id: string, signal: AbortSignal) => {
+    const res = await fetch(`${address}/api/junctions/${id}/stream`, { signal, headers: { origin: "http://localhost:5173" } });
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    const frame = async () => {
+      while (!buf.includes("\n\n")) buf += decoder.decode((await reader.read()).value, { stream: true });
+      const end = buf.indexOf("\n\n");
+      const text = buf.slice(0, end);
+      buf = buf.slice(end + 2);
+      const data = /^data: (.*)$/m.exec(text)?.[1];
+      return { event: /^event: (.*)$/m.exec(text)?.[1], data: data === undefined ? undefined : JSON.parse(data) };
+    };
+    return { res, frame };
+  };
+
   it("pushes the current state immediately and again on every change", async () => {
-    const address = await app.listen({ port: 0, host: "127.0.0.1" });
     const ctrl = new AbortController();
-    const res = await fetch(`${address}/api/junctions/junction-b/stream`, { signal: ctrl.signal, headers: { origin: "http://localhost:5173" } });
+    const { res, frame } = await open("junction-b", ctrl.signal);
     expect(res.headers.get("content-type")).toMatch(/text\/event-stream/);
     expect(res.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
-    const reader = res.body!.getReader();
     const next = async () => {
-      let text = "";
-      while (!text.includes("\n\n")) text += new TextDecoder().decode((await reader.read()).value);
-      return JSON.parse(text.split("data: ")[1]);
+      for (;;) {
+        const f = await frame();
+        if (f.event === "state") return f.data;
+      }
     };
     const first = await next();
     expect(first.id).toBe("junction-b");
@@ -293,13 +328,23 @@ describe("live stream", () => {
     expect(second.queues.WEST).toBe(first.queues.WEST + 1);
     ctrl.abort();
   });
+
+  it("sends a ping event the page can see, so a quiet stream can be told from a dead one", async () => {
+    const ctrl = new AbortController();
+    const { frame } = await open("junction-b", ctrl.signal);
+    expect((await frame()).event).toBe("state");
+    // SSE comments (": ...") are dropped by EventSource, so a heartbeat must be a named event with data.
+    const ping = await frame();
+    expect(ping).toEqual({ event: "ping", data: now });
+    ctrl.abort();
+  });
 });
 
 describe("restart", () => {
   it("reloads every junction from disk and forces each through all-red again", async () => {
     const before = await state("junction-b");
     await app.close();
-    built = await buildApp({ dbPath, clock, tickMs: 0, seed: false });
+    built = await buildApp({ dbPath, clock, tickMs: 0, seed: false, streamHeartbeatMs: 50 });
     app = built.app;
     const after = await state("junction-b");
     expect(after.mode).toBe("DEGRADED");

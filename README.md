@@ -13,9 +13,9 @@ Requires **Node.js 22.13 or newer** (the built-in `node:sqlite` module; no nativ
 | --- | --- |
 | `backend/src/domain/` | Framework-free state machine: `model.ts` (types, defaults), `engine.ts` (the `decide` reducer), `scoring.ts`, `safety.ts` (invariant guard) |
 | `backend/src/application/` | `JunctionActor` (per-junction serial queue), `InterlockService` (boot, ticker, routing), ports |
-| `backend/src/infra/` | SQLite schema and migrations, `InterlockStore` (transactional commit, audit hash chain, queries), simulated PLC |
+| `backend/src/infra/` | SQLite schema and migrations, `InterlockStore` (transactional commit, audit hash chain, queries), simulated PLC, steady clock |
 | `backend/src/http/` | Fastify routes, zod request schemas, JSON view of a junction |
-| `backend/test/` | 56 tests: engine (incl. a 3000-step randomized invariant fuzz), actor/persistence, HTTP end-to-end |
+| `backend/test/` | 61 tests: engine (incl. a 3000-step randomized invariant fuzz), actor/persistence, HTTP end-to-end, clock |
 | `frontend/src/` | React operator console (plan view, controls, stress test, journal) |
 | `docs/` | [`api.md`](docs/api.md) and a Postman collection |
 
@@ -43,6 +43,8 @@ Requires **Node.js 22.13 or newer** (the built-in `node:sqlite` module; no nativ
 ```
 
 **Domain separation.** `backend/src/domain` imports nothing from Fastify, SQLite or the clock. `decide(prev, input, now)` returns a `Decision`: the next state plus audit entries, controller commands to send, and vehicle passages to record, all as data. The engine has no timers. Time advances through `TICK` inputs that the service sends every 200 ms (`TICK_MS`), so no request handler ever sleeps, and tests drive the engine with a fake clock.
+
+**Time source.** Every engine timer is the difference between two clock readings: yellow, all-red, min/max green, ACK timeout, override TTL and emergency hold. The service reads time from `infra/clock.ts`, which samples wall-clock time once at boot and then advances it with the monotonic counter. An NTP step or a manual clock change therefore cannot freeze an ACK timeout (clock set back) or cut a yellow short (clock set forward). Readings stay close to wall time, so they can be stored and shown (see item 10 in section 5).
 
 **Race-condition prevention.**
 
@@ -126,7 +128,8 @@ Yellow is at least 5000 ms and all-red at least 2000 ms. These are floors: `POST
 - Duplicate `event_id`s are deduplicated in the database and return `status: "duplicate"`.
 - `sequence_no` is tracked per vehicle:
   - an event that is not newer than the last one seen for that vehicle is `STALE` and changes nothing;
-  - a clear that arrives before its arrival leaves a tombstone, so the late arrival is ignored (`LATE_ARRIVAL_IGNORED`) instead of creating a phantom vehicle.
+  - a clear that arrives before its arrival leaves a tombstone, so the late arrival is ignored (`LATE_ARRIVAL_IGNORED`) instead of creating a phantom vehicle;
+  - a newer arrival for a vehicle that is already waiting must agree with what is held for it. Same approach and class: `REPEATED_ARRIVAL`, only its sequence is refreshed. Another approach or another class: refused with 422 `VEHICLE_CONFLICT` and audited as `TELEMETRY_REJECTED`, and the vehicle stays where it is until its `VEHICLE_CLEARED` arrives. That report means a clear was lost or two devices share an id. The server can't tell which report is right, and guessing could move a vehicle off the approach it is really on or start an emergency preemption from a bad report.
 - Queues are always recomputed from the set of vehicles present, so they cannot drift or go negative. The database also enforces `CHECK (queue_* >= 0)`.
 
 ## 3. Crash Recovery Protocol
@@ -175,41 +178,64 @@ On real hardware the PLC must also fall back to all-red on its own watchdog when
 - **ACK semantics.** An ACK means "the controller says its outputs now equal this command". It can optionally carry `actual_signals`; if those differ from the command, that is a `SIGNAL_MISMATCH` and the junction fails safe. A NACK keeps the previous `actual`.
 - **Fail-safe retries.** In fail-safe, all-red is re-sent with backoff `ack_timeout · 2^(n-1)`, capped at 60 s, until the controller confirms. An operator cannot clear fail-safe by command; only controller confirmation can. This was a deliberate choice; a plant may want a supervised "acknowledge and resume" with a second person.
 - **Emergency vehicles are vehicles.** They queue and appear in counts like any other. The emergency preemption ends when that vehicle's `VEHICLE_CLEARED` arrives or when the max hold passes.
-- **Server time** drives all timers (monotonic clock in the actor). Multi-instance deployment is out of scope: one process owns a database file, and the version check guards against a second writer.
+- **Server time** drives all timers, from the steady clock described in section 1, so neither device clocks nor changes to the server's own clock can shorten a clearance interval. Multi-instance deployment is out of scope: one process owns a database file, and the version check guards against a second writer.
 - **Bay interlocks and AGVs.** The title mentions bay interlocks but the scope section only describes junction traffic. Bay door and dock interlocks are not modeled; they would be another actor type using the same pattern.
 - **Questions I would ask the plant:** should an operator be allowed to force all-red (a "stop all" button) from any mode? When an emergency arrives on the phase that is already green, should it hold that green (current behaviour: the scheduler pauses and the max-hold timer starts at once) or let normal scheduling continue? Who may cancel fail-safe, and does it need two people?
 
-## 5. Implementation Status & Next Steps
+## 5. Implementation Status & Remaining Items
+
+Safety and data consistency came before feature count. Where a gap could not be closed properly within the prototype, it is listed below with its impact rather than patched over.
 
 **Done**
 
 - Domain engine with all four modes, clearance sequencing, scoring with starvation and hysteresis, emergency FIFO arbitration, manual override with TTL, supersede and resume, and fail-safe with backoff and recovery.
 - Hard-invariant guard on every commit; 3000-step randomized fuzz test.
 - SQLite persistence with versioned migrations, transactional commits, optimistic locking, DB-level idempotency, append-only and hash-chained audit log, restart recovery.
-- REST API as specified, plus SSE live stream, batch telemetry, history filters with cursor paging and facets, audit verification, controller command log, throughput statistics.
+- Timers that ignore system clock changes (steady clock), and refusal of contradictory vehicle reports (`VEHICLE_CONFLICT`) so queues and audit log never disagree.
+- REST API as specified, plus SSE live stream with a visible heartbeat, batch telemetry, history filters with cursor paging and facets, audit verification, controller command log, throughput statistics.
 - Simulated PLC with six behaviours (AUTO_ACK, DELAYED_ACK, NACK, OFFLINE, STUCK, MANUAL) per junction.
 - Operator console:
   - live plan view (lit lamp = actual, caret = desired, dashed frame = unconfirmed) and alarm banner;
   - traffic, override and controller panels with pending/disabled states;
   - one-click concurrent stress test that verifies its own results;
   - filterable journal and junction creation;
-  - offline handling that disables all controls and reconnects with backoff;
+  - offline handling: all controls disabled, timers frozen at the last snapshot instead of counting on, a silent stream detected and replaced, reconnection about 1 s after the server is back;
   - responsive from 375 px to wide control-room screens.
-- 56 automated tests (`npm test`).
+- 61 automated tests (`npm test`).
 
-**Partial**
+### Remaining items and known limitations
 
-- The PLC is simulated in-process. The `ControllerPort` interface is the seam for a real one, but no field protocol is implemented.
-- Statistics are computed on demand with SQL. Fine for one plant, not for years of history.
-- No authentication: `operator_id` is self-declared.
+Ordered by safety impact first, then data consistency, then the rest.
 
-**Next**
+| # | Item | Status | Impact | Mitigation today / why deferred |
+| --- | --- | --- | --- | --- |
+| 1 | **PLC-side watchdog** | Not implemented (the PLC is simulated) | If this server dies or hangs, real lamps would hold their last state, which could be green. | Restart recovery forces all-red before anything else (section 3). The fallback to all-red when the supervisory link stops must live in the controller itself; no server can guarantee it. |
+| 2 | **Storage failure while running** | Fails closed in software only | If SQLite cannot write (disk full, I/O error), a junction keeps its last committed state. Inputs return 500, ticks cannot advance a stage, and no further commands are sent. A yellow that is lit stays lit until the PLC watchdog (item 1) acts. `/health` still answers `ok`. | Deliberate: sending an all-red that was never recorded would break persist-before-dispatch and leave a gap in the audit log. Next: report storage health on `/health`, and stop the PLC heartbeat after a failed commit so the controller's own watchdog takes over. |
+| 3 | **Fail-safe skips yellow** | By design | Entering fail-safe from GREEN commands all-red at once (the only GREEN→RED path), so drivers get no yellow warning. | Once the controller can't be trusted, the priority is red as fast as possible. A plant that wants yellow first would change one transition in `engine.ts` and in the guard. This is an open question for the plant (section 4). |
+| 4 | **Lost `VEHICLE_CLEARED`** | No presence timeout | A vehicle whose clear never arrives stays queued. Its phase keeps getting green time, and its growing wait feeds the starvation bonus. If the same vehicle later reports from another approach, it is refused (`VEHICLE_CONFLICT`) rather than moved. | Re-sending the clear fixes it (it is idempotent). An emergency that never clears is released after `max_emergency_hold_ms`. A presence timeout, or an audited operator "remove vehicle" command, is under Next; both need the plant to decide who may remove a vehicle. |
+| 5 | **Very late arrivals** | Bounded | A clear that arrives before its arrival is remembered for 15 min (`departed_retention_ms`, `model.ts`). An arrival delayed longer than that creates a phantom vehicle (see item 4). | The memory stays bounded, and 15 min is far beyond any realistic delay on a plant network. |
+| 6 | **No authentication or authorization** | Not implemented | `operator_id` is self-declared. Anyone who can reach the port can send telemetry, operator commands or controller ACKs. CORS accepts any origin. | Out of scope for the prototype: run it only on an isolated network. AuthN/RBAC is under Next. |
+| 7 | **Single process per database** | By design | A second server on the same file would run its own ticker. The version check makes the losing writer reload instead of overwriting, but nothing elects a leader, so the two would keep conflicting. | Run one process per database file. PostgreSQL with row or advisory locks is the path to several nodes. |
+| 8 | **Live view freshness** | Bounded | If the live stream dies without an error (half-open connection), the console notices within 12 s and switches to polling. Until then it shows the last state it received. | The server pings every 5 s. A full server outage is caught sooner by the junction-list poll (≤ 2.5 s): the console then shows NO LINK, disables controls and freezes its timers. |
+| 9 | **Simulator ACK bookkeeping** | Simulator only | A manual ACK from the console updates the simulated lamp outputs before the ACK reaches the junction's queue. If a newer command overtakes it, the simulator can briefly show outputs the engine never confirmed. | The engine still treats the overtaken ACK as stale and ignores it. Only the simulator's own record of its lamps is affected, until the next command it applies. A real adapter would read lamp state from the controller. |
+| 10 | **Steady-clock drift** | Accepted | Timers are unaffected, but stored and displayed timestamps can drift from wall time by however much the OS has corrected its clock since boot. | Reset at every restart. Timestamps are for audit and display. Ordering uses the actor queue and the audit row id, never wall time. |
+| 11 | **Audit retention** | Grows forever | `audit_log`, `telemetry_events` and `controller_commands` are never pruned; triggers block `DELETE` on the audit log. | Fine for a prototype. Production needs archive-and-rotate that keeps the hash chain verifiable, for example a signed checkpoint row per archived segment. |
+| 12 | **Field protocols** | Not implemented | The PLC is simulated in-process. | The `ControllerPort` interface is the seam for a real adapter. |
+| 13 | **Statistics** | Partial | Computed with SQL on every request. | Fine for one plant. Years of history would need pre-aggregated tables. |
+| 14 | **Test coverage** | Partial | There are no automated UI tests; the console was checked by hand in a browser, including server stop/start. Load testing stops at the 50-request burst test and the console's stress test, with no long soak run. | The safety logic lives in the backend, where it is unit-, fuzz- and end-to-end-tested. The console only displays state and forwards intents. |
+| 15 | **Bay / dock interlocks** | Not modelled | Named in the title, but not described in the scope (section 4). | They would be another actor type using the same pattern. |
 
-1. Real controller adapter (Modbus/TCP or OPC UA) with PLC-side watchdog, and actual-signal read-back independent of ACKs.
-2. MQTT ingestion for sensors (the bonus transport). It would feed the same actor, with the same idempotency.
-3. AuthN/RBAC: operators can request overrides, supervisors can clear fail-safe; signed audit entries per user.
-4. PostgreSQL for multi-node deployment, with `SELECT … FOR UPDATE` or advisory locks replacing the in-process actor as the serialization point.
-5. Bay/dock interlock actors; a traffic generator for soak tests; alarm shelving and an alarm history in the UI.
+**Next**, in order:
+
+1. Real controller adapter (Modbus/TCP or OPC UA) with a PLC-side watchdog and actual-signal read-back independent of ACKs (items 1, 12).
+2. Storage health on `/health`, and dropping the PLC heartbeat after a failed commit (item 2).
+3. AuthN/RBAC: operators request overrides, supervisors clear fail-safe and remove vehicles; signed audit entries per user (items 4, 6).
+4. Presence timeout or an audited "remove vehicle" command (item 4).
+5. MQTT ingestion for sensors (the bonus transport), feeding the same actor with the same idempotency.
+6. PostgreSQL for multi-node deployment, with `SELECT … FOR UPDATE` or advisory locks as the serialization point (item 7).
+7. Audit archiving with signed checkpoints (item 11).
+8. Browser tests for the console (Playwright) and a traffic generator for soak tests (item 14).
+9. Bay/dock interlock actors; alarm shelving and an alarm history in the UI.
 
 ## 6. AI / Tool Usage
 
@@ -232,7 +258,7 @@ On real hardware the PLC must also fall back to all-red on its own watchdog when
 ```
 npm install
 npm run dev            # backend (tsx watch, :3000) + Vite (:5173) with /api proxied
-npm test               # 56 backend tests
+npm test               # 61 backend tests
 npm run build          # typecheck + build both packages
 npm start              # serve the built console and API from :3000
 npm run seed           # create the database and junction-a without starting the server

@@ -418,6 +418,24 @@ function onArrival(ctx: Ctx, i: TelemetryInput) {
     if (i.sequence <= present.sequence) {
       ctx.outcome = "STALE";
       ctx.log({ type: "TELEMETRY_STALE", ...base, detail: { event: i.type, sequence_no: i.sequence, last_sequence_no: present.sequence } });
+    } else if (present.direction !== i.direction || present.type !== i.vehicleType) {
+      // A newer arrival that contradicts what we hold for this vehicle means a clear was missed or two
+      // devices share an id. Guessing (moving it, re-targeting an emergency) could desync queues from
+      // reality, so refuse it until the sensor sends the clear. State and audit stay in agreement.
+      ctx.reject(
+        "VEHICLE_CONFLICT",
+        `${i.vehicleId} is already waiting on ${present.direction} as ${present.type}; send its VEHICLE_CLEARED first`,
+        {
+          event: i.type,
+          vehicle_id: i.vehicleId,
+          sequence_no: i.sequence,
+          reported_direction: i.direction,
+          reported_type: i.vehicleType,
+          present_direction: present.direction,
+          present_type: present.type,
+        },
+        "TELEMETRY_REJECTED",
+      );
     } else {
       present.sequence = i.sequence;
       ctx.outcome = "REPEATED_ARRIVAL";

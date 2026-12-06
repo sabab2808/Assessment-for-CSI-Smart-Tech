@@ -32,7 +32,8 @@ export class JunctionActor {
     public state: JunctionState,
     private readonly store: InterlockStore,
     private readonly controller: ControllerPort,
-    private readonly clock: () => number = Date.now,
+    /** epoch ms that never jumps (see infra/clock.ts); injected so tests can drive time */
+    private readonly clock: () => number,
   ) {}
 
   get id() {
